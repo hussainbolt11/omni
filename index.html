@@ -1,39 +1,190 @@
-import { useState, useEffect, useCallback } from 'react';
-import { createClient, User, Session } from '@supabase/supabase-js';
+/*
+ * ============================================================================
+ * OMNIBLOG - COMPLETE DATABASE-DRIVEN ARTICLE PUBLISHING & SOCIAL NETWORK
+ * ============================================================================
+ *
+ * DATABASE SCHEMA (Supabase/PostgreSQL):
+ * ============================================================================
+ *
+ * -- Enable UUID extension
+ * CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+ *
+ * -- USERS TABLE
+ * CREATE TABLE users (
+ *   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+ *   username TEXT UNIQUE NOT NULL,
+ *   display_name TEXT NOT NULL,
+ *   email TEXT UNIQUE NOT NULL,
+ *   avatar_url TEXT,
+ *   bio TEXT DEFAULT '',
+ *   created_at TIMESTAMPTZ DEFAULT NOW(),
+ *   updated_at TIMESTAMPTZ DEFAULT NOW()
+ * );
+ *
+ * -- ARTICLES TABLE
+ * CREATE TABLE articles (
+ *   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+ *   author_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   title TEXT NOT NULL,
+ *   content TEXT NOT NULL,
+ *   excerpt TEXT DEFAULT '',
+ *   cover_image TEXT,
+ *   tags TEXT[] DEFAULT '{}',
+ *   published BOOLEAN DEFAULT true,
+ *   created_at TIMESTAMPTZ DEFAULT NOW(),
+ *   updated_at TIMESTAMPTZ DEFAULT NOW()
+ * );
+ *
+ * -- COMMENTS TABLE
+ * CREATE TABLE comments (
+ *   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+ *   article_id UUID NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+ *   author_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   parent_id UUID REFERENCES comments(id) ON DELETE CASCADE,
+ *   content TEXT NOT NULL,
+ *   created_at TIMESTAMPTZ DEFAULT NOW()
+ * );
+ *
+ * -- LIKES TABLE
+ * CREATE TABLE likes (
+ *   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+ *   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   article_id UUID REFERENCES articles(id) ON DELETE CASCADE,
+ *   comment_id UUID REFERENCES comments(id) ON DELETE CASCADE,
+ *   created_at TIMESTAMPTZ DEFAULT NOW(),
+ *   UNIQUE(user_id, article_id),
+ *   UNIQUE(user_id, comment_id),
+ *   CHECK (article_id IS NOT NULL OR comment_id IS NOT NULL)
+ * );
+ *
+ * -- FOLLOWS TABLE
+ * CREATE TABLE follows (
+ *   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+ *   follower_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   following_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   created_at TIMESTAMPTZ DEFAULT NOW(),
+ *   UNIQUE(follower_id, following_id),
+ *   CHECK (follower_id != following_id)
+ * );
+ *
+ * -- BOOKMARKS TABLE
+ * CREATE TABLE bookmarks (
+ *   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+ *   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   article_id UUID NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+ *   created_at TIMESTAMPTZ DEFAULT NOW(),
+ *   UNIQUE(user_id, article_id)
+ * );
+ *
+ * -- NOTIFICATIONS TABLE
+ * CREATE TABLE notifications (
+ *   id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+ *   type TEXT NOT NULL CHECK (type IN ('follow', 'like', 'comment', 'bookmark')),
+ *   from_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   to_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ *   article_id UUID REFERENCES articles(id) ON DELETE CASCADE,
+ *   comment_id UUID REFERENCES comments(id) ON DELETE CASCADE,
+ *   read BOOLEAN DEFAULT false,
+ *   created_at TIMESTAMPTZ DEFAULT NOW()
+ * );
+ *
+ * -- INDEXES
+ * CREATE INDEX idx_articles_author ON articles(author_id);
+ * CREATE INDEX idx_articles_created ON articles(created_at DESC);
+ * CREATE INDEX idx_comments_article ON comments(article_id);
+ * CREATE INDEX idx_likes_article ON likes(article_id);
+ * CREATE INDEX idx_follows_follower ON follows(follower_id);
+ * CREATE INDEX idx_follows_following ON follows(following_id);
+ * CREATE INDEX idx_bookmarks_user ON bookmarks(user_id);
+ * CREATE INDEX idx_notifications_to_user ON notifications(to_user_id);
+ *
+ * -- ENABLE RLS ON ALL TABLES
+ * ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ * ALTER TABLE articles ENABLE ROW LEVEL SECURITY;
+ * ALTER TABLE comments ENABLE ROW LEVEL SECURITY;
+ * ALTER TABLE likes ENABLE ROW LEVEL SECURITY;
+ * ALTER TABLE follows ENABLE ROW LEVEL SECURITY;
+ * ALTER TABLE bookmarks ENABLE ROW LEVEL SECURITY;
+ * ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
+ *
+ * -- RLS POLICIES
+ * CREATE POLICY "users_select" ON users FOR SELECT TO authenticated USING (true);
+ * CREATE POLICY "users_insert" ON users FOR INSERT TO authenticated WITH CHECK (true);
+ * CREATE POLICY "users_update" ON users FOR UPDATE TO authenticated USING (auth.uid() = id);
+ *
+ * CREATE POLICY "articles_select" ON articles FOR SELECT TO authenticated USING (true);
+ * CREATE POLICY "articles_insert" ON articles FOR INSERT TO authenticated WITH CHECK (auth.uid() = author_id);
+ * CREATE POLICY "articles_update" ON articles FOR UPDATE TO authenticated USING (auth.uid() = author_id);
+ * CREATE POLICY "articles_delete" ON articles FOR DELETE TO authenticated USING (auth.uid() = author_id);
+ *
+ * CREATE POLICY "comments_select" ON comments FOR SELECT TO authenticated USING (true);
+ * CREATE POLICY "comments_insert" ON comments FOR INSERT TO authenticated WITH CHECK (auth.uid() = author_id);
+ * CREATE POLICY "comments_delete" ON comments FOR DELETE TO authenticated USING (auth.uid() = author_id);
+ *
+ * CREATE POLICY "likes_select" ON likes FOR SELECT TO authenticated USING (true);
+ * CREATE POLICY "likes_insert" ON likes FOR INSERT TO authenticated WITH CHECK (auth.uid() = user_id);
+ * CREATE POLICY "likes_delete" ON likes FOR DELETE TO authenticated USING (auth.uid() = user_id);
+ *
+ * CREATE POLICY "follows_select" ON follows FOR SELECT TO authenticated USING (true);
+ * CREATE POLICY "follows_insert" ON follows FOR INSERT TO authenticated WITH CHECK (auth.uid() = follower_id);
+ * CREATE POLICY "follows_delete" ON follows FOR DELETE TO authenticated USING (auth.uid() = follower_id);
+ *
+ * CREATE POLICY "bookmarks_select" ON bookmarks FOR SELECT TO authenticated USING (true);
+ * CREATE POLICY "bookmarks_insert" ON bookmarks FOR INSERT TO authenticated WITH CHECK (auth.uid() = user_id);
+ * CREATE POLICY "bookmarks_delete" ON bookmarks FOR DELETE TO authenticated USING (auth.uid() = user_id);
+ *
+ * CREATE POLICY "notifications_select" ON notifications FOR SELECT TO authenticated USING (auth.uid() = to_user_id);
+ * CREATE POLICY "notifications_insert" ON notifications FOR INSERT TO authenticated WITH CHECK (true);
+ * CREATE POLICY "notifications_update" ON notifications FOR UPDATE TO authenticated USING (auth.uid() = to_user_id);
+ *
+ * ============================================================================
+ */
+
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { createClient } from '@supabase/supabase-js';
 import {
-  Home, Search, Bell, User as UserIcon, Plus, Heart, MessageCircle, Bookmark, Share2,
-  MoreHorizontal, Trash2, Edit3, X, Check, Settings, LogOut, Users, Eye, Clock, Send,
-  ArrowLeft, Image, Hash, ExternalLink, Loader2, TrendingUp, PenTool,
+  Home, Search, Plus, Bell, User, LogOut, Heart, MessageCircle,
+  Bookmark, TrendingUp, Clock, ArrowLeft, Send, RefreshCw,
+  Edit3, Trash2, X, Check, Bold, Italic, Code, Quote, List, Link,
+  Eye, Users, FileText, Menu
 } from 'lucide-react';
 
-const supabase = createClient(
-  import.meta.env.VITE_SUPABASE_URL,
-  import.meta.env.VITE_SUPABASE_ANON_KEY
-);
+// ============================================================================
+// SUPABASE CLIENT INITIALIZATION
+// ============================================================================
 
-// ===== TYPES =====
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+
+const supabase = createClient(supabaseUrl, supabaseAnonKey);
+
+// ============================================================================
+// TYPE DEFINITIONS
+// ============================================================================
+
 interface Profile {
   id: string;
   username: string;
-  display_name: string | null;
+  display_name: string;
+  email: string;
   avatar_url: string | null;
-  bio: string | null;
-  website: string | null;
-  location: string | null;
-  created_at: string;
-}
-
-interface Post {
-  id: string;
-  user_id: string;
-  title: string | null;
-  content: string;
-  image_url: string | null;
-  tags: string[] | null;
-  views_count: number;
+  bio: string;
   created_at: string;
   updated_at: string;
-  profiles: Profile;
+}
+
+interface Article {
+  id: string;
+  author_id: string;
+  title: string;
+  content: string;
+  excerpt: string;
+  cover_image: string | null;
+  tags: string[];
+  published: boolean;
+  created_at: string;
+  updated_at: string;
+  author?: Profile;
   likes_count?: number;
   comments_count?: number;
   is_liked?: boolean;
@@ -42,12 +193,12 @@ interface Post {
 
 interface Comment {
   id: string;
-  post_id: string;
-  user_id: string;
+  article_id: string;
+  author_id: string;
   parent_id: string | null;
   content: string;
   created_at: string;
-  profiles: Profile;
+  author?: Profile;
   likes_count?: number;
   is_liked?: boolean;
   replies?: Comment[];
@@ -55,300 +206,1242 @@ interface Comment {
 
 interface Notification {
   id: string;
-  user_id: string;
-  actor_id: string;
-  type: 'like' | 'comment' | 'follow' | 'mention';
-  post_id: string | null;
+  type: 'follow' | 'like' | 'comment' | 'bookmark';
+  from_user_id: string;
+  to_user_id: string;
+  article_id: string | null;
   comment_id: string | null;
   read: boolean;
   created_at: string;
-  actor: Profile;
-  post?: Post;
+  from_user?: Profile;
+  article?: Article;
 }
 
-// ===== UTILITY FUNCTIONS =====
-const timeAgo = (date: string) => {
-  const seconds = Math.floor((new Date().getTime() - new Date(date).getTime()) / 1000);
-  const intervals = [
-    { label: 'y', seconds: 31536000 },
-    { label: 'mo', seconds: 2592000 },
-    { label: 'w', seconds: 604800 },
-    { label: 'd', seconds: 86400 },
-    { label: 'h', seconds: 3600 },
-    { label: 'm', seconds: 60 },
-  ];
-  for (const interval of intervals) {
-    const count = Math.floor(seconds / interval.seconds);
-    if (count >= 1) return `${count}${interval.label}`;
-  }
-  return 'now';
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function formatRelativeTime(dateString: string): string {
+  const date = new Date(dateString);
+  const now = new Date();
+  const diff = now.getTime() - date.getTime();
+
+  const minutes = Math.floor(diff / 60000);
+  const hours = Math.floor(diff / 3600000);
+  const days = Math.floor(diff / 86400000);
+
+  if (minutes < 1) return 'Just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  if (hours < 24) return `${hours}h ago`;
+  if (days < 7) return `${days}d ago`;
+
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function generateAvatarUrl(name: string): string {
+  return `https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(name)}&backgroundColor=00A3FF`;
+}
+
+function renderMarkdown(content: string): string {
+  let html = content
+    .replace(/```(\w+)?\n([\s\S]*?)```/g, '<pre class="bg-[#0A0A0A] border border-[#2A2D35] rounded-lg p-4 my-4 overflow-x-auto"><code class="text-sm text-[#E0E0E0]">$2</code></pre>')
+    .replace(/`([^`]+)`/g, '<code class="bg-[#1A1D23] px-1.5 py-0.5 rounded text-[#00A3FF] text-sm">$1</code>')
+    .replace(/^### (.*$)/gm, '<h3 class="text-lg font-semibold text-white mt-6 mb-2">$1</h3>')
+    .replace(/^## (.*$)/gm, '<h2 class="text-xl font-semibold text-white mt-8 mb-3">$1</h2>')
+    .replace(/^# (.*$)/gm, '<h1 class="text-2xl font-bold text-white mt-6 mb-4">$1</h1>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-white">$1</strong>')
+    .replace(/\*([^*]+)\*/g, '<em class="italic text-[#E0E0E0]">$1</em>')
+    .replace(/^[-*] (.*$)/gm, '<li class="text-[#E0E0E0] ml-4 mb-1">$1</li>')
+    .replace(/^> (.*$)/gm, '<blockquote class="border-l-4 border-[#00A3FF] pl-4 py-2 my-4 bg-[#1A1D23] rounded-r-lg text-[#E0E0E0] italic">$1</blockquote>')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" class="text-[#00A3FF] hover:underline" target="_blank" rel="noopener">$1</a>')
+    .replace(/\n\n/g, '</p><p class="text-[#E0E0E0] my-4 leading-relaxed">')
+    .replace(/\n/g, '<br/>');
+
+  return `<p class="text-[#E0E0E0] my-4 leading-relaxed">${html}</p>`;
+}
+
+// ============================================================================
+// AVATAR COMPONENT
+// ============================================================================
+
+interface AvatarProps {
+  src: string | null;
+  alt: string;
+  size?: 'sm' | 'md' | 'lg' | 'xl';
+  className?: string;
+}
+
+const Avatar: React.FC<AvatarProps> = ({ src, alt, size = 'md', className = '' }) => {
+  const sizeClasses = {
+    sm: 'w-8 h-8',
+    md: 'w-10 h-10',
+    lg: 'w-12 h-12',
+    xl: 'w-16 h-16'
+  };
+
+  return (
+    <img
+      src={src || generateAvatarUrl(alt)}
+      alt={alt}
+      className={`rounded-full object-cover border-2 border-[#2A2D35] ${sizeClasses[size]} ${className}`}
+    />
+  );
 };
 
-// ===== COMPONENTS =====
+// ============================================================================
+// BUTTON COMPONENT
+// ============================================================================
 
-// Avatar Component
-const Avatar = ({ src, username, size = 'md' }: { src: string | null; username: string; size?: 'sm' | 'md' | 'lg' | 'xl' }) => {
-  const sizeClasses = { sm: 'w-8 h-8 text-sm', md: 'w-10 h-10 text-base', lg: 'w-16 h-16 text-xl', xl: 'w-24 h-24 text-3xl' };
-  const colors = ['bg-blue-500', 'bg-green-500', 'bg-yellow-500', 'bg-red-500', 'bg-purple-500', 'bg-pink-500', 'bg-indigo-500', 'bg-teal-500'];
-  const colorIndex = username.charCodeAt(0) % colors.length;
-  return src ? (
-    <img src={src} alt={username} className={`${sizeClasses[size]} rounded-full object-cover`} />
-  ) : (
-    <div className={`${sizeClasses[size]} ${colors[colorIndex]} rounded-full flex items-center justify-center text-white font-semibold`}>
-      {username.charAt(0).toUpperCase()}
+interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
+  size?: 'sm' | 'md' | 'lg';
+  loading?: boolean;
+}
+
+const Button: React.FC<ButtonProps> = ({
+  children,
+  variant = 'primary',
+  size = 'md',
+  loading = false,
+  className = '',
+  disabled,
+  ...props
+}) => {
+  const baseClasses = 'inline-flex items-center justify-center font-medium rounded-lg transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed';
+
+  const variantClasses = {
+    primary: 'bg-[#00A3FF] hover:bg-[#0090E0] text-white',
+    secondary: 'bg-[#1A1D23] hover:bg-[#252830] text-white border border-[#2A2D35]',
+    ghost: 'bg-transparent hover:bg-[#1A1D23] text-[#E0E0E0]',
+    danger: 'bg-red-500/20 hover:bg-red-500/30 text-red-400'
+  };
+
+  const sizeClasses = {
+    sm: 'px-3 py-1.5 text-sm gap-1.5',
+    md: 'px-4 py-2 text-sm gap-2',
+    lg: 'px-6 py-3 text-base gap-2'
+  };
+
+  return (
+    <button
+      className={`${baseClasses} ${variantClasses[variant]} ${sizeClasses[size]} ${className}`}
+      disabled={disabled || loading}
+      {...props}
+    >
+      {loading && <RefreshCw className="w-4 h-4 animate-spin" />}
+      {children}
+    </button>
+  );
+};
+
+// ============================================================================
+// BADGE COMPONENT
+// ============================================================================
+
+interface BadgeProps {
+  children: React.ReactNode;
+  variant?: 'default' | 'primary';
+}
+
+const Badge: React.FC<BadgeProps> = ({ children, variant = 'default' }) => {
+  const variantClasses = {
+    default: 'bg-[#1A1D23] text-[#E0E0E0]',
+    primary: 'bg-[#00A3FF]/20 text-[#00A3FF]'
+  };
+
+  return (
+    <span className={`px-2 py-1 rounded-full text-xs font-medium ${variantClasses[variant]}`}>
+      {children}
+    </span>
+  );
+};
+
+// ============================================================================
+// MAIN APPLICATION
+// ============================================================================
+
+function App() {
+  // State Management
+  const [user, setUser] = useState<Profile | null>(null);
+  const [session, setSession] = useState<boolean | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [activeView, setActiveView] = useState<'home' | 'explore' | 'create' | 'notifications' | 'profile' | 'article' | 'userProfile'>('home');
+  const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [articles, setArticles] = useState<Article[]>([]);
+  const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // Check session on mount
+  useEffect(() => {
+    checkSession();
+  }, []);
+
+  // Fetch articles when user is authenticated
+  useEffect(() => {
+    if (session && user && activeView === 'home') {
+      fetchArticles();
+    }
+  }, [session, user, activeView]);
+
+  // Fetch notifications count
+  useEffect(() => {
+    if (session && user) {
+      fetchUnreadCount();
+    }
+  }, [session, user]);
+
+  const checkSession = async () => {
+    try {
+      const { data: { session: sbSession } } = await supabase.auth.getSession();
+
+      if (sbSession?.user) {
+        const { data: profile } = await supabase
+          .from('users')
+          .select('*')
+          .eq('id', sbSession.user.id)
+          .single();
+
+        if (profile) {
+          setUser(profile);
+          setSession(true);
+        }
+      }
+      setSession(!!sbSession);
+    } catch (error) {
+      console.error('Session check failed:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const fetchArticles = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('articles')
+        .select(`
+          *,
+          author:users!articles_author_id_fkey(*)
+        `)
+        .eq('published', true)
+        .order('created_at', { ascending: false })
+        .limit(20);
+
+      if (!error && data) {
+        // Fetch like and bookmark status for current user
+        const articlesWithMeta = await Promise.all(
+          data.map(async (article) => {
+            const [likesResult, bookmarksResult, commentsResult] = await Promise.all([
+              supabase.from('likes').select('id', { count: 'exact' }).eq('article_id', article.id),
+              supabase.from('bookmarks').select('id').eq('article_id', article.id).eq('user_id', user?.id).single(),
+              supabase.from('comments').select('id', { count: 'exact' }).eq('article_id', article.id)
+            ]);
+
+            return {
+              ...article,
+              likes_count: likesResult.count || 0,
+              comments_count: commentsResult.count || 0,
+              is_liked: false,
+              is_bookmarked: !!bookmarksResult.data
+            };
+          })
+        );
+        setArticles(articlesWithMeta);
+      }
+    } catch (error) {
+      console.error('Failed to fetch articles:', error);
+    }
+  };
+
+  const fetchUnreadCount = async () => {
+    if (!user) return;
+
+    try {
+      const { count } = await supabase
+        .from('notifications')
+        .select('id', { count: 'exact' })
+        .eq('to_user_id', user.id)
+        .eq('read', false);
+
+      setUnreadCount(count || 0);
+    } catch (error) {
+      console.error('Failed to fetch unread count:', error);
+    }
+  };
+
+  // ========================================================================
+  // SIGN UP HANDLER
+  // ========================================================================
+
+  const handleSignUp = async (username: string, displayName: string, email: string, password: string, bio: string) => {
+    try {
+      setLoading(true);
+
+      // Create auth user
+      const { data: authData, error: authError } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: {
+            username,
+            display_name: displayName
+          }
+        }
+      });
+
+      if (authError) throw authError;
+
+      if (authData.user) {
+        // Wait a moment for the trigger to create the profile
+        await new Promise(resolve => setTimeout(resolve, 1000));
+
+        // Create profile manually if trigger doesn't exist
+        const { error: profileError } = await supabase
+          .from('users')
+          .upsert({
+            id: authData.user.id,
+            username,
+            display_name: displayName,
+            email,
+            bio,
+            avatar_url: generateAvatarUrl(displayName)
+          });
+
+        if (profileError && !profileError.message.includes('duplicate')) {
+          throw profileError;
+        }
+
+        // Fetch the created profile
+        const { data: profile } = await supabase
+          .from('users')
+          .select('*')
+          .eq('id', authData.user.id)
+          .single();
+
+        if (profile) {
+          setUser(profile);
+          setSession(true);
+        }
+      }
+    } catch (error: any) {
+      console.error('Sign up failed:', error);
+      throw error;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // ========================================================================
+  // SIGN IN HANDLER
+  // ========================================================================
+
+  const handleSignIn = async (email: string, password: string) => {
+    try {
+      setLoading(true);
+
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email,
+        password
+      });
+
+      if (error) throw error;
+
+      if (data.user) {
+        const { data: profile } = await supabase
+          .from('users')
+          .select('*')
+          .eq('id', data.user.id)
+          .single();
+
+        if (profile) {
+          setUser(profile);
+          setSession(true);
+        }
+      }
+    } catch (error: any) {
+      console.error('Sign in failed:', error);
+      throw error;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // ========================================================================
+  // SIGN OUT HANDLER
+  // ========================================================================
+
+  const handleSignOut = async () => {
+    await supabase.auth.signOut();
+    setUser(null);
+    setSession(false);
+    setArticles([]);
+    setNotifications([]);
+    setActiveView('home');
+  };
+
+  // ========================================================================
+  // ARTICLE HANDLERS
+  // ========================================================================
+
+  const createArticle = async (title: string, content: string, tags: string[], coverImage: string) => {
+    if (!user) return;
+
+    try {
+      const excerpt = content.replace(/[#*`\[\]]/g, '').slice(0, 150);
+
+      const { data, error } = await supabase
+        .from('articles')
+        .insert({
+          author_id: user.id,
+          title,
+          content,
+          excerpt,
+          tags,
+          cover_image: coverImage || null,
+          published: true
+        })
+        .select()
+        .single();
+
+      if (error) throw error;
+
+      if (data) {
+        await fetchArticles();
+        return data.id;
+      }
+    } catch (error) {
+      console.error('Failed to create article:', error);
+      throw error;
+    }
+  };
+
+  const deleteArticle = async (articleId: string) => {
+    try {
+      const { error } = await supabase
+        .from('articles')
+        .delete()
+        .eq('id', articleId)
+        .eq('author_id', user?.id);
+
+      if (error) throw error;
+      await fetchArticles();
+    } catch (error) {
+      console.error('Failed to delete article:', error);
+    }
+  };
+
+  const toggleLike = async (articleId: string) => {
+    if (!user) return;
+
+    try {
+      const { data: existing } = await supabase
+        .from('likes')
+        .select('id')
+        .eq('article_id', articleId)
+        .eq('user_id', user.id)
+        .single();
+
+      if (existing) {
+        await supabase.from('likes').delete().eq('id', existing.id);
+      } else {
+        await supabase.from('likes').insert({
+          user_id: user.id,
+          article_id: articleId
+        });
+
+        // Create notification
+        const article = articles.find(a => a.id === articleId);
+        if (article && article.author_id !== user.id) {
+          await supabase.from('notifications').insert({
+            type: 'like',
+            from_user_id: user.id,
+            to_user_id: article.author_id,
+            article_id: articleId
+          });
+        }
+      }
+
+      await fetchArticles();
+    } catch (error) {
+      console.error('Failed to toggle like:', error);
+    }
+  };
+
+  const toggleBookmark = async (articleId: string) => {
+    if (!user) return;
+
+    try {
+      const { data: existing } = await supabase
+        .from('bookmarks')
+        .select('id')
+        .eq('article_id', articleId)
+        .eq('user_id', user.id)
+        .single();
+
+      if (existing) {
+        await supabase.from('bookmarks').delete().eq('id', existing.id);
+      } else {
+        await supabase.from('bookmarks').insert({
+          user_id: user.id,
+          article_id: articleId
+        });
+
+        // Create notification
+        const article = articles.find(a => a.id === articleId);
+        if (article && article.author_id !== user.id) {
+          await supabase.from('notifications').insert({
+            type: 'bookmark',
+            from_user_id: user.id,
+            to_user_id: article.author_id,
+            article_id: articleId
+          });
+        }
+      }
+
+      await fetchArticles();
+    } catch (error) {
+      console.error('Failed to toggle bookmark:', error);
+    }
+  };
+
+  // ========================================================================
+  // COMMENT HANDLERS
+  // ========================================================================
+
+  const addComment = async (articleId: string, content: string, parentId?: string) => {
+    if (!user) return;
+
+    try {
+      const { error } = await supabase
+        .from('comments')
+        .insert({
+          article_id: articleId,
+          author_id: user.id,
+          content,
+          parent_id: parentId || null
+        });
+
+      if (error) throw error;
+
+      // Create notification
+      const article = articles.find(a => a.id === articleId);
+      if (article && article.author_id !== user.id) {
+        await supabase.from('notifications').insert({
+          type: 'comment',
+          from_user_id: user.id,
+          to_user_id: article.author_id,
+          article_id: articleId
+        });
+      }
+
+      await fetchArticles();
+    } catch (error) {
+      console.error('Failed to add comment:', error);
+    }
+  };
+
+  // ========================================================================
+  // FOLLOW HANDLER
+  // ========================================================================
+
+  const toggleFollow = async (targetUserId: string) => {
+    if (!user) return;
+
+    try {
+      const { data: existing } = await supabase
+        .from('follows')
+        .select('id')
+        .eq('follower_id', user.id)
+        .eq('following_id', targetUserId)
+        .single();
+
+      if (existing) {
+        await supabase.from('follows').delete().eq('id', existing.id);
+      } else {
+        await supabase.from('follows').insert({
+          follower_id: user.id,
+          following_id: targetUserId
+        });
+
+        // Create notification
+        if (targetUserId !== user.id) {
+          await supabase.from('notifications').insert({
+            type: 'follow',
+            from_user_id: user.id,
+            to_user_id: targetUserId
+          });
+        }
+      }
+    } catch (error) {
+      console.error('Failed to toggle follow:', error);
+    }
+  };
+
+  // ========================================================================
+  // UPDATE PROFILE
+  // ========================================================================
+
+  const updateProfile = async (updates: Partial<Profile>) => {
+    if (!user) return;
+
+    try {
+      const { error } = await supabase
+        .from('users')
+        .update(updates)
+        .eq('id', user.id);
+
+      if (error) throw error;
+
+      setUser({ ...user, ...updates });
+    } catch (error) {
+      console.error('Failed to update profile:', error);
+      throw error;
+    }
+  };
+
+  // ========================================================================
+  // NAVIGATION
+  // ========================================================================
+
+  const navigateToArticle = (articleId: string) => {
+    setSelectedArticleId(articleId);
+    setActiveView('article');
+  };
+
+  const navigateToUser = (userId: string) => {
+    setSelectedUserId(userId);
+    setActiveView('userProfile');
+  };
+
+  const goBack = () => {
+    if (activeView === 'article' || activeView === 'userProfile') {
+      setActiveView('home');
+      setSelectedArticleId(null);
+      setSelectedUserId(null);
+    }
+  };
+
+  // ========================================================================
+  // LOADING STATE
+  // ========================================================================
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#101114] flex items-center justify-center">
+        <div className="text-center">
+          <RefreshCw className="w-8 h-8 text-[#00A3FF] animate-spin mx-auto mb-4" />
+          <p className="text-[#E0E0E0]">Loading OmniBlog...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // ========================================================================
+  // AUTH WALL (SIGN UP REQUIRED)
+  // ========================================================================
+
+  if (!session) {
+    return <AuthWall onSignUp={handleSignUp} onSignIn={handleSignIn} />;
+  }
+
+  // ========================================================================
+  // MAIN APP RENDER
+  // ========================================================================
+
+  return (
+    <div className="min-h-screen bg-[#101114] text-white">
+      <Navigation
+        user={user}
+        activeView={activeView}
+        setActiveView={setActiveView}
+        unreadCount={unreadCount}
+        onSignOut={handleSignOut}
+        mobileMenuOpen={mobileMenuOpen}
+        setMobileMenuOpen={setMobileMenuOpen}
+      />
+
+      <main className="lg:ml-64 pt-16 pb-20 lg:pb-4">
+        {activeView === 'home' && (
+          <HomeView
+            user={user}
+            articles={articles}
+            onNavigateToArticle={navigateToArticle}
+            onNavigateToUser={navigateToUser}
+          />
+        )}
+        {activeView === 'explore' && (
+          <ExploreView
+            user={user}
+            articles={articles}
+            searchQuery={searchQuery}
+            setSearchQuery={setSearchQuery}
+            onNavigateToArticle={navigateToArticle}
+            onNavigateToUser={navigateToUser}
+            onFollow={toggleFollow}
+          />
+        )}
+        {activeView === 'create' && (
+          <CreateView
+            user={user}
+            onCreateArticle={createArticle}
+            onNavigateToArticle={navigateToArticle}
+            setActiveView={setActiveView}
+          />
+        )}
+        {activeView === 'notifications' && (
+          <NotificationsView
+            user={user}
+            onNavigateToUser={navigateToUser}
+            onNavigateToArticle={navigateToArticle}
+          />
+        )}
+        {activeView === 'profile' && (
+          <ProfileView
+            user={user}
+            onUpdateProfile={updateProfile}
+            onNavigateToArticle={navigateToArticle}
+            onSignOut={handleSignOut}
+          />
+        )}
+        {activeView === 'article' && selectedArticleId && (
+          <ArticleView
+            user={user}
+            articleId={selectedArticleId}
+            onGoBack={goBack}
+            onNavigateToUser={navigateToUser}
+            onToggleLike={toggleLike}
+            onToggleBookmark={toggleBookmark}
+            onAddComment={addComment}
+            onDeleteArticle={deleteArticle}
+          />
+        )}
+        {activeView === 'userProfile' && selectedUserId && (
+          <UserProfileView
+            currentUser={user}
+            userId={selectedUserId}
+            onGoBack={goBack}
+            onToggleFollow={toggleFollow}
+            onNavigateToArticle={navigateToArticle}
+          />
+        )}
+      </main>
+
+      {/* Floating Create Button (Mobile) */}
+      <button
+        onClick={() => setActiveView('create')}
+        className="lg:hidden fixed bottom-24 right-4 w-14 h-14 rounded-full bg-[#00A3FF] text-white shadow-lg flex items-center justify-center hover:bg-[#0090E0] transition-colors z-30"
+      >
+        <Plus className="w-6 h-6" />
+      </button>
+    </div>
+  );
+}
+
+// ============================================================================
+// AUTH WALL COMPONENT
+// ============================================================================
+
+interface AuthWallProps {
+  onSignUp: (username: string, displayName: string, email: string, password: string, bio: string) => Promise<void>;
+  onSignIn: (email: string, password: string) => Promise<void>;
+}
+
+const AuthWall: React.FC<AuthWallProps> = ({ onSignUp, onSignIn }) => {
+  const [mode, setMode] = useState<'signup' | 'signin'>('signup');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  // Sign Up Form State
+  const [username, setUsername] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [bio, setBio] = useState('');
+
+  // Sign In Form State
+  const [signInEmail, setSignInEmail] = useState('');
+  const [signInPassword, setSignInPassword] = useState('');
+
+  const handleSignUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+
+    try {
+      if (!username.trim() || !displayName.trim() || !email.trim() || !password.trim()) {
+        throw new Error('All fields are required');
+      }
+      if (password.length < 6) {
+        throw new Error('Password must be at least 6 characters');
+      }
+
+      await onSignUp(username.trim(), displayName.trim(), email.trim(), password, bio);
+    } catch (err: any) {
+      setError(err.message || 'Sign up failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+
+    try {
+      await onSignIn(signInEmail, signInPassword);
+    } catch (err: any) {
+      setError(err.message || 'Sign in failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#101114] flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-[#1A1D23] rounded-2xl p-8 border border-[#2A2D35]">
+        <div className="text-center mb-8">
+          <div className="w-16 h-16 rounded-2xl bg-[#00A3FF] flex items-center justify-center mx-auto mb-4">
+            <FileText className="w-8 h-8 text-white" />
+          </div>
+          <h1 className="text-3xl font-bold text-white mb-2">OmniBlog</h1>
+          <p className="text-[#E0E0E0]">
+            {mode === 'signup' ? 'Create your account to get started' : 'Welcome back'}
+          </p>
+        </div>
+
+        {mode === 'signup' ? (
+          <form onSubmit={handleSignUp} className="space-y-4">
+            <div>
+              <label className="block text-sm text-[#E0E0E0] mb-2">Username</label>
+              <input
+                type="text"
+                value={username}
+                onChange={e => setUsername(e.target.value)}
+                className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+                placeholder="yourname"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-sm text-[#E0E0E0] mb-2">Display Name</label>
+              <input
+                type="text"
+                value={displayName}
+                onChange={e => setDisplayName(e.target.value)}
+                className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+                placeholder="Your Name"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-sm text-[#E0E0E0] mb-2">Email</label>
+              <input
+                type="email"
+                value={email}
+                onChange={e => setEmail(e.target.value)}
+                className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+                placeholder="you@example.com"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-sm text-[#E0E0E0] mb-2">Password</label>
+              <input
+                type="password"
+                value={password}
+                onChange={e => setPassword(e.target.value)}
+                className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+                placeholder="Min. 6 characters"
+                required
+                minLength={6}
+              />
+            </div>
+            <div>
+              <label className="block text-sm text-[#E0E0E0] mb-2">Bio (optional)</label>
+              <textarea
+                value={bio}
+                onChange={e => setBio(e.target.value)}
+                className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors resize-none"
+                placeholder="Tell us about yourself..."
+                rows={3}
+              />
+            </div>
+
+            {error && <p className="text-red-400 text-sm text-center">{error}</p>}
+
+            <Button type="submit" className="w-full" loading={loading}>
+              Create Account
+            </Button>
+
+            <p className="text-center text-[#E0E0E0] mt-4">
+              Already have an account?{' '}
+              <button
+                type="button"
+                onClick={() => { setMode('signin'); setError(''); }}
+                className="text-[#00A3FF] hover:underline"
+              >
+                Sign in
+              </button>
+            </p>
+          </form>
+        ) : (
+          <form onSubmit={handleSignIn} className="space-y-4">
+            <div>
+              <label className="block text-sm text-[#E0E0E0] mb-2">Email</label>
+              <input
+                type="email"
+                value={signInEmail}
+                onChange={e => setSignInEmail(e.target.value)}
+                className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+                placeholder="you@example.com"
+                required
+              />
+            </div>
+            <div>
+              <label className="block text-sm text-[#E0E0E0] mb-2">Password</label>
+              <input
+                type="password"
+                value={signInPassword}
+                onChange={e => setSignInPassword(e.target.value)}
+                className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+                placeholder="Enter your password"
+                required
+              />
+            </div>
+
+            {error && <p className="text-red-400 text-sm text-center">{error}</p>}
+
+            <Button type="submit" className="w-full" loading={loading}>
+              Sign In
+            </Button>
+
+            <p className="text-center text-[#E0E0E0] mt-4">
+              Don't have an account?{' '}
+              <button
+                type="button"
+                onClick={() => { setMode('signup'); setError(''); }}
+                className="text-[#00A3FF] hover:underline"
+              >
+                Sign up
+              </button>
+            </p>
+          </form>
+        )}
+      </div>
     </div>
   );
 };
 
-// Modal Component
-const Modal = ({ isOpen, onClose, children, title }: { isOpen: boolean; onClose: () => void; children: React.ReactNode; title?: string }) => {
-  if (!isOpen) return null;
+// ============================================================================
+// NAVIGATION COMPONENT
+// ============================================================================
+
+interface NavigationProps {
+  user: Profile | null;
+  activeView: string;
+  setActiveView: (view: any) => void;
+  unreadCount: number;
+  onSignOut: () => void;
+  mobileMenuOpen: boolean;
+  setMobileMenuOpen: (open: boolean) => void;
+}
+
+const Navigation: React.FC<NavigationProps> = ({
+  user,
+  activeView,
+  setActiveView,
+  unreadCount,
+  onSignOut,
+  mobileMenuOpen,
+  setMobileMenuOpen
+}) => {
+  const navItems = [
+    { id: 'home', icon: Home, label: 'Home' },
+    { id: 'explore', icon: Search, label: 'Explore' },
+    { id: 'create', icon: Plus, label: 'Create' },
+    { id: 'notifications', icon: Bell, label: 'Notifications', badge: unreadCount },
+    { id: 'profile', icon: User, label: 'Profile' },
+  ];
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
-      <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-hidden">
-        {title && (
-          <div className="flex items-center justify-between p-4 border-b border-gray-200">
-            <h2 className="text-lg font-bold text-gray-900">{title}</h2>
-            <button onClick={onClose} className="p-2 hover:bg-gray-100 rounded-full transition-colors">
-              <X size={20} className="text-gray-500" />
+    <>
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex flex-col fixed left-0 top-0 h-screen w-64 bg-[#101114] border-r border-[#2A2D35] p-4 z-40">
+        <div className="flex items-center gap-3 mb-8 px-2">
+          <div className="w-10 h-10 rounded-xl bg-[#00A3FF] flex items-center justify-center">
+            <FileText className="w-6 h-6 text-white" />
+          </div>
+          <h1 className="text-xl font-bold text-white">OmniBlog</h1>
+        </div>
+
+        <nav className="flex-1 space-y-1">
+          {navItems.map(item => (
+            <button
+              key={item.id}
+              onClick={() => setActiveView(item.id)}
+              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all duration-200 ${
+                activeView === item.id
+                  ? 'bg-[#00A3FF]/20 text-[#00A3FF]'
+                  : 'text-[#E0E0E0] hover:bg-[#1A1D23]'
+              }`}
+            >
+              <item.icon className="w-5 h-5" />
+              <span className="font-medium">{item.label}</span>
+              {item.badge !== undefined && item.badge > 0 && (
+                <span className="ml-auto bg-[#00A3FF] text-white text-xs font-bold px-2 py-0.5 rounded-full">
+                  {item.badge}
+                </span>
+              )}
+            </button>
+          ))}
+        </nav>
+
+        {user && (
+          <div className="mt-auto pt-4 border-t border-[#2A2D35]">
+            <div className="flex items-center gap-3 p-2 mb-2">
+              <Avatar src={user.avatar_url} alt={user.display_name} size="sm" />
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium text-white truncate">{user.display_name}</p>
+                <p className="text-xs text-[#E0E0E0] truncate">@{user.username}</p>
+              </div>
+            </div>
+            <button
+              onClick={onSignOut}
+              className="w-full flex items-center gap-3 px-4 py-2 rounded-xl text-[#E0E0E0] hover:bg-[#1A1D23] hover:text-white transition-colors"
+            >
+              <LogOut className="w-5 h-5" />
+              <span>Sign Out</span>
             </button>
           </div>
         )}
-        <div className="overflow-y-auto max-h-[calc(90vh-80px)]">{children}</div>
-      </div>
-    </div>
-  );
-};
+      </aside>
 
-// Loading Spinner
-const LoadingSpinner = ({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) => {
-  const sizes = { sm: 'w-4 h-4', md: 'w-8 h-8', lg: 'w-12 h-12' };
-  return <Loader2 className={`${sizes[size]} animate-spin text-blue-500`} />;
-};
-
-// Auth Component
-const Auth = ({ onSuccess }: { onSuccess: () => void }) => {
-  const [isLogin, setIsLogin] = useState(true);
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [username, setUsername] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    setError(null);
-    try {
-      if (isLogin) {
-        const { error } = await supabase.auth.signInWithPassword({ email, password });
-        if (error) throw error;
-        onSuccess();
-      } else {
-        const { data, error } = await supabase.auth.signUp({ email, password });
-        if (error) throw error;
-        if (data.user) {
-          await supabase.from('profiles').insert({
-            id: data.user.id,
-            username: username.toLowerCase().replace(/[^a-z0-9_]/g, ''),
-            display_name: displayName || username,
-          });
-          onSuccess();
-        }
-      }
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-purple-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md">
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center gap-2 mb-4">
-            <div className="w-12 h-12 bg-gradient-to-br from-blue-500 to-purple-600 rounded-xl flex items-center justify-center">
-              <PenTool className="w-7 h-7 text-white" />
+      {/* Mobile Header */}
+      <header className="lg:hidden fixed top-0 left-0 right-0 bg-[#101114]/90 backdrop-blur-lg border-b border-[#2A2D35] px-4 py-3 z-40">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-[#00A3FF] flex items-center justify-center">
+              <FileText className="w-4 h-4 text-white" />
             </div>
-            <h1 className="text-4xl font-bold bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">Omniblog</h1>
+            <h1 className="text-lg font-bold text-white">OmniBlog</h1>
           </div>
-          <p className="text-gray-500 text-lg">Where stories come alive</p>
-        </div>
-        <div className="bg-white rounded-2xl shadow-xl p-8">
-          <div className="flex mb-6 bg-gray-100 rounded-lg p-1">
-            <button onClick={() => setIsLogin(true)} className={`flex-1 py-2 px-4 rounded-md text-sm font-medium transition-all ${isLogin ? 'bg-white shadow text-gray-900' : 'text-gray-500'}`}>Sign In</button>
-            <button onClick={() => setIsLogin(false)} className={`flex-1 py-2 px-4 rounded-md text-sm font-medium transition-all ${!isLogin ? 'bg-white shadow text-gray-900' : 'text-gray-500'}`}>Sign Up</button>
-          </div>
-          <form onSubmit={handleSubmit} className="space-y-4">
-            {!isLogin && (
-              <>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Username</label>
-                  <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" placeholder="johndoe" required={!isLogin} />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Display Name</label>
-                  <input type="text" value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" placeholder="John Doe" />
-                </div>
-              </>
-            )}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Email</label>
-              <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" placeholder="you@example.com" required />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Password</label>
-              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" placeholder="••••••••" required />
-            </div>
-            {error && <div className="p-3 bg-red-50 text-red-600 text-sm rounded-lg">{error}</div>}
-            <button type="submit" disabled={loading} className="w-full py-3 bg-gradient-to-r from-blue-500 to-purple-600 text-white rounded-lg font-medium hover:from-blue-600 hover:to-purple-700 disabled:opacity-50 transition-all flex items-center justify-center gap-2">
-              {loading ? <LoadingSpinner size="sm" /> : isLogin ? 'Sign In' : 'Create Account'}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setActiveView('notifications')}
+              className="relative p-2 rounded-lg text-[#E0E0E0] hover:bg-[#1A1D23] transition-colors"
+            >
+              <Bell className="w-5 h-5" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1 -right-1 bg-[#00A3FF] text-white text-xs font-bold w-5 h-5 rounded-full flex items-center justify-center">
+                  {unreadCount}
+                </span>
+              )}
             </button>
-          </form>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-// Create/Edit Post Modal
-const CreatePostModal = ({ isOpen, onClose, onPost, editPost }: { isOpen: boolean; onClose: () => void; onPost: () => void; editPost?: Post | null }) => {
-  const [title, setTitle] = useState('');
-  const [content, setContent] = useState('');
-  const [imageUrl, setImageUrl] = useState('');
-  const [tags, setTags] = useState('');
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (editPost) {
-      setTitle(editPost.title || '');
-      setContent(editPost.content);
-      setImageUrl(editPost.image_url || '');
-      setTags(editPost.tags?.join(', ') || '');
-    } else {
-      setTitle('');
-      setContent('');
-      setImageUrl('');
-      setTags('');
-    }
-  }, [editPost, isOpen]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    try {
-      const tagArray = tags.split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
-      const postData = { title: title || null, content, image_url: imageUrl || null, tags: tagArray.length > 0 ? tagArray : null };
-      if (editPost) {
-        await supabase.from('posts').update(postData).eq('id', editPost.id);
-      } else {
-        const { data: { user } } = await supabase.auth.getUser();
-        if (user) await supabase.from('posts').insert({ ...postData, user_id: user.id });
-      }
-      onPost();
-      onClose();
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <Modal isOpen={isOpen} onClose={onClose} title={editPost ? 'Edit Post' : 'Create Post'}>
-      <form onSubmit={handleSubmit} className="p-6 space-y-4">
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">Title (optional)</label>
-          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" placeholder="Give your post a title..." />
-        </div>
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">Content</label>
-          <textarea value={content} onChange={(e) => setContent(e.target.value)} className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent resize-none h-40" placeholder="What's on your mind?" required />
-        </div>
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">Image URL (optional)</label>
-          <div className="relative">
-            <Image size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input type="url" value={imageUrl} onChange={(e) => setImageUrl(e.target.value)} className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" placeholder="https://example.com/image.jpg" />
+            {user && (
+              <button onClick={() => setActiveView('profile')} className="p-1">
+                <Avatar src={user.avatar_url} alt={user.display_name} size="sm" />
+              </button>
+            )}
           </div>
         </div>
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">Tags (comma-separated)</label>
-          <div className="relative">
-            <Hash size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-            <input type="text" value={tags} onChange={(e) => setTags(e.target.value)} className="w-full pl-10 pr-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent" placeholder="technology, design, startup" />
-          </div>
-        </div>
-        <div className="flex gap-3 pt-2">
-          <button type="button" onClick={onClose} className="flex-1 py-2.5 border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition-colors">Cancel</button>
-          <button type="submit" disabled={loading || !content.trim()} className="flex-1 py-2.5 bg-gradient-to-r from-blue-500 to-purple-600 text-white rounded-lg font-medium hover:from-blue-600 hover:to-purple-700 disabled:opacity-50 transition-all flex items-center justify-center gap-2">
-            {loading ? <LoadingSpinner size="sm" /> : editPost ? 'Update' : 'Publish'}
+      </header>
+
+      {/* Mobile Bottom Navigation */}
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 bg-[#101114]/90 backdrop-blur-lg border-t border-[#2A2D35] px-2 py-2 z-40">
+        <div className="flex justify-around">
+          {navItems.slice(0, 4).map(item => (
+            <button
+              key={item.id}
+              onClick={() => setActiveView(item.id)}
+              className={`relative flex flex-col items-center justify-center p-2 rounded-xl min-w-[64px] transition-colors ${
+                activeView === item.id ? 'text-[#00A3FF]' : 'text-[#E0E0E0]'
+              }`}
+            >
+              <item.icon className="w-5 h-5" />
+              <span className="text-xs mt-1">{item.label}</span>
+              {item.badge !== undefined && item.badge > 0 && (
+                <span className="absolute top-1 right-2 bg-[#00A3FF] text-white text-xs font-bold w-4 h-4 rounded-full flex items-center justify-center">
+                  {item.badge}
+                </span>
+              )}
+            </button>
+          ))}
+          <button
+            onClick={() => setActiveView('profile')}
+            className={`flex flex-col items-center justify-center p-2 rounded-xl min-w-[64px] transition-colors ${
+              activeView === 'profile' ? 'text-[#00A3FF]' : 'text-[#E0E0E0]'
+            }`}
+          >
+            <User className="w-5 h-5" />
+            <span className="text-xs mt-1">Profile</span>
           </button>
         </div>
-      </form>
-    </Modal>
+      </nav>
+    </>
   );
 };
 
-// Post Card Component
-const PostCard = ({ post, onLike, onBookmark, onDelete, onEdit, onComment, onClick }: { post: Post; onLike: () => void; onBookmark: () => void; onDelete: () => void; onEdit: () => void; onComment: () => void; onClick: () => void }) => {
-  const [showMenu, setShowMenu] = useState(false);
+// ============================================================================
+// HOME VIEW COMPONENT
+// ============================================================================
+
+interface HomeViewProps {
+  user: Profile | null;
+  articles: Article[];
+  onNavigateToArticle: (id: string) => void;
+  onNavigateToUser: (id: string) => void;
+}
+
+const HomeView: React.FC<HomeViewProps> = ({ user, articles, onNavigateToArticle, onNavigateToUser }) => {
   return (
-    <article className="bg-white rounded-xl shadow-sm hover:shadow-md transition-all duration-200 overflow-hidden">
-      <div className="p-5">
-        <div className="flex items-start justify-between mb-3">
-          <div className="flex items-center gap-3 cursor-pointer" onClick={(e) => { e.stopPropagation(); onClick(); }}>
-            <Avatar src={post.profiles.avatar_url} username={post.profiles.username} />
-            <div>
-              <div className="font-semibold text-gray-900 hover:text-blue-600 transition-colors">{post.profiles.display_name || post.profiles.username}</div>
-              <div className="flex items-center gap-2 text-sm text-gray-500">
-                <span>@{post.profiles.username}</span>
-                <span>·</span>
-                <span className="flex items-center gap-1"><Clock size={12} />{timeAgo(post.created_at)}</span>
+    <div className="max-w-4xl mx-auto px-4 py-6">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Main Feed */}
+        <div className="lg:col-span-2 space-y-4">
+          {articles.length === 0 ? (
+            <div className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] p-12 text-center">
+              <FileText className="w-12 h-12 text-[#E0E0E0] mx-auto mb-4" />
+              <h2 className="text-xl font-semibold text-white mb-2">No articles yet</h2>
+              <p className="text-[#E0E0E0]">Be the first to publish an article!</p>
+            </div>
+          ) : (
+            articles.map(article => (
+              <ArticleCard
+                key={article.id}
+                article={article}
+                onClick={() => onNavigateToArticle(article.id)}
+                onAuthorClick={() => onNavigateToUser(article.author_id)}
+              />
+            ))
+          )}
+        </div>
+
+        {/* Sidebar */}
+        <div className="space-y-6">
+          {user && (
+            <div className="bg-[#1A1D23] rounded-xl border border-[#2A2D35] p-4">
+              <div className="flex items-center gap-3 mb-4">
+                <Avatar src={user.avatar_url} alt={user.display_name} size="md" />
+                <div>
+                  <p className="font-medium text-white">{user.display_name}</p>
+                  <p className="text-sm text-[#E0E0E0]">@{user.username}</p>
+                </div>
               </div>
             </div>
-          </div>
-          <div className="relative">
-            <button onClick={(e) => { e.stopPropagation(); setShowMenu(!showMenu); }} className="p-2 hover:bg-gray-100 rounded-full transition-colors">
-              <MoreHorizontal size={18} className="text-gray-500" />
-            </button>
-            {showMenu && (
-              <div className="absolute right-0 top-8 bg-white rounded-lg shadow-lg border border-gray-100 py-1 min-w-[120px] z-10">
-                <button onClick={(e) => { e.stopPropagation(); setShowMenu(false); onEdit(); }} className="w-full px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-50 flex items-center gap-2"><Edit3 size={14} /> Edit</button>
-                <button onClick={(e) => { e.stopPropagation(); setShowMenu(false); onDelete(); }} className="w-full px-4 py-2 text-left text-sm text-red-600 hover:bg-red-50 flex items-center gap-2"><Trash2 size={14} /> Delete</button>
+          )}
+
+          {/* Trending */}
+          <div className="bg-[#1A1D23] rounded-xl border border-[#2A2D35] p-4">
+            <h3 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[#00A3FF]" />
+              Trending
+            </h3>
+            {articles.length === 0 ? (
+              <p className="text-sm text-[#E0E0E0]">No trending articles yet</p>
+            ) : (
+              <div className="space-y-3">
+                {articles.slice(0, 5).map((article, index) => (
+                  <button
+                    key={article.id}
+                    onClick={() => onNavigateToArticle(article.id)}
+                    className="w-full text-left group"
+                  >
+                    <div className="flex gap-3">
+                      <span className="text-2xl font-bold text-[#2A2D35]">{index + 1}</span>
+                      <div>
+                        <p className="text-sm text-white group-hover:text-[#00A3FF] transition-colors line-clamp-2">
+                          {article.title}
+                        </p>
+                        <p className="text-xs text-[#E0E0E0]">{article.likes_count || 0} likes</p>
+                      </div>
+                    </div>
+                  </button>
+                ))}
               </div>
             )}
           </div>
         </div>
-        <div onClick={onClick} className="cursor-pointer">
-          {post.title && <h3 className="text-xl font-bold text-gray-900 mb-2 hover:text-blue-600 transition-colors">{post.title}</h3>}
-          <p className="text-gray-700 leading-relaxed whitespace-pre-wrap">{post.content}</p>
-          {post.image_url && <img src={post.image_url} alt="" className="mt-4 rounded-lg w-full max-h-96 object-cover" />}
-          {post.tags && post.tags.length > 0 && (
-            <div className="flex flex-wrap gap-2 mt-3">
-              {post.tags.map((tag, i) => <span key={i} className="px-3 py-1 bg-blue-50 text-blue-600 text-sm rounded-full hover:bg-blue-100 transition-colors cursor-pointer">#{tag}</span>)}
-            </div>
-          )}
+      </div>
+    </div>
+  );
+};
+
+// ============================================================================
+// ARTICLE CARD COMPONENT
+// ============================================================================
+
+interface ArticleCardProps {
+  article: Article;
+  onClick: () => void;
+  onAuthorClick: () => void;
+  compact?: boolean;
+}
+
+const ArticleCard: React.FC<ArticleCardProps> = ({ article, onClick, onAuthorClick, compact = false }) => {
+  return (
+    <article
+      className={`bg-[#1A1D23] rounded-xl border border-[#2A2D35] overflow-hidden hover:border-[#00A3FF]/50 transition-all duration-300 cursor-pointer ${compact ? 'p-4' : ''}`}
+      onClick={onClick}
+    >
+      {!compact && article.cover_image && (
+        <div className="relative h-48 overflow-hidden">
+          <img
+            src={article.cover_image}
+            alt={article.title}
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#101114] via-transparent to-transparent" />
         </div>
-        <div className="flex items-center justify-between mt-4 pt-4 border-t border-gray-100">
-          <div className="flex items-center gap-6">
-            <button onClick={(e) => { e.stopPropagation(); onLike(); }} className={`flex items-center gap-1.5 transition-colors ${post.is_liked ? 'text-red-500' : 'text-gray-500 hover:text-red-500'}`}>
-              <Heart size={18} fill={post.is_liked ? 'currentColor' : 'none'} />
-              <span className="text-sm font-medium">{post.likes_count || 0}</span>
-            </button>
-            <button onClick={(e) => { e.stopPropagation(); onComment(); }} className="flex items-center gap-1.5 text-gray-500 hover:text-blue-500 transition-colors">
-              <MessageCircle size={18} />
-              <span className="text-sm font-medium">{post.comments_count || 0}</span>
-            </button>
-            <button className="flex items-center gap-1.5 text-gray-500 hover:text-green-500 transition-colors"><Share2 size={18} /></button>
+      )}
+
+      <div className={`${compact ? '' : 'p-5'}`}>
+        <div className="flex items-center gap-3 mb-3">
+          <div
+            className="cursor-pointer hover:opacity-80"
+            onClick={(e) => { e.stopPropagation(); onAuthorClick(); }}
+          >
+            <Avatar src={article.author?.avatar_url || null} alt={article.author?.display_name || 'Author'} size="sm" />
           </div>
+          <div className="flex-1 min-w-0">
+            <p
+              className="text-sm font-medium text-white truncate hover:text-[#00A3FF] cursor-pointer"
+              onClick={(e) => { e.stopPropagation(); onAuthorClick(); }}
+            >
+              {article.author?.display_name || 'Unknown'}
+            </p>
+            <p className="text-xs text-[#E0E0E0]">{formatRelativeTime(article.created_at)}</p>
+          </div>
+        </div>
+
+        <h3 className={`font-semibold text-white mb-2 ${compact ? 'text-base' : 'text-lg'}`}>
+          {article.title}
+        </h3>
+
+        <p className="text-[#E0E0E0] text-sm mb-3 line-clamp-2">
+          {article.excerpt || article.content.replace(/[#*`\[\]]/g, '').slice(0, 150)}
+        </p>
+
+        {article.tags && article.tags.length > 0 && (
+          <div className="flex flex-wrap gap-2 mb-4">
+            {article.tags.slice(0, 3).map(tag => (
+              <Badge key={tag}>{tag}</Badge>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between pt-3 border-t border-[#2A2D35]">
           <div className="flex items-center gap-4">
-            <span className="flex items-center gap-1 text-gray-400 text-sm"><Eye size={14} />{post.views_count}</span>
-            <button onClick={(e) => { e.stopPropagation(); onBookmark(); }} className={`transition-colors ${post.is_bookmarked ? 'text-blue-500' : 'text-gray-500 hover:text-blue-500'}`}>
-              <Bookmark size={18} fill={post.is_bookmarked ? 'currentColor' : 'none'} />
-            </button>
+            <span className="flex items-center gap-1 text-[#E0E0E0]">
+              <Heart className="w-4 h-4" />
+              <span className="text-sm">{article.likes_count || 0}</span>
+            </span>
+            <span className="flex items-center gap-1 text-[#E0E0E0]">
+              <MessageCircle className="w-4 h-4" />
+              <span className="text-sm">{article.comments_count || 0}</span>
+            </span>
           </div>
         </div>
       </div>
@@ -356,578 +1449,1127 @@ const PostCard = ({ post, onLike, onBookmark, onDelete, onEdit, onComment, onCli
   );
 };
 
-// Comment Component
-const CommentItem = ({ comment, onLike, onReply, isReply = false }: { comment: Comment; onLike: () => void; onReply: (parentId: string) => void; isReply?: boolean }) => {
-  const [showReplies, setShowReplies] = useState(false);
+// ============================================================================
+// EXPLORE VIEW COMPONENT
+// ============================================================================
+
+interface ExploreViewProps {
+  user: Profile | null;
+  articles: Article[];
+  searchQuery: string;
+  setSearchQuery: (q: string) => void;
+  onNavigateToArticle: (id: string) => void;
+  onNavigateToUser: (id: string) => void;
+  onFollow: (id: string) => void;
+}
+
+const ExploreView: React.FC<ExploreViewProps> = ({
+  user,
+  articles,
+  searchQuery,
+  setSearchQuery,
+  onNavigateToArticle,
+  onNavigateToUser,
+  onFollow
+}) => {
+  const [activeTab, setActiveTab] = useState<'trending' | 'latest'>('trending');
+
+  const filteredArticles = useMemo(() => {
+    if (!searchQuery.trim()) return articles;
+    const query = searchQuery.toLowerCase();
+    return articles.filter(a =>
+      a.title.toLowerCase().includes(query) ||
+      a.tags?.some(t => t.toLowerCase().includes(query)) ||
+      a.author?.username?.toLowerCase().includes(query) ||
+      a.author?.display_name?.toLowerCase().includes(query)
+    );
+  }, [articles, searchQuery]);
+
+  const sortedArticles = useMemo(() => {
+    if (activeTab === 'trending') {
+      return [...filteredArticles].sort((a, b) => (b.likes_count || 0) - (a.likes_count || 0));
+    }
+    return [...filteredArticles].sort((a, b) =>
+      new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+  }, [filteredArticles, activeTab]);
+
   return (
-    <div className={isReply ? 'ml-12 pl-4 border-l-2 border-gray-100' : ''}>
-      <div className="flex gap-3 py-3">
-        <Avatar src={comment.profiles.avatar_url} username={comment.profiles.username} size="sm" />
-        <div className="flex-1">
-          <div className="flex items-center gap-2 mb-1">
-            <span className="font-semibold text-gray-900 text-sm">{comment.profiles.display_name || comment.profiles.username}</span>
-            <span className="text-gray-400 text-xs">@{comment.profiles.username}</span>
-            <span className="text-gray-400 text-xs">· {timeAgo(comment.created_at)}</span>
-          </div>
-          <p className="text-gray-700 text-sm">{comment.content}</p>
-          <div className="flex items-center gap-4 mt-2">
-            <button onClick={onLike} className={`flex items-center gap-1 text-xs ${comment.is_liked ? 'text-red-500' : 'text-gray-400 hover:text-red-500'}`}>
-              <Heart size={14} fill={comment.is_liked ? 'currentColor' : 'none'} />{comment.likes_count || 0}
-            </button>
-            {!isReply && <button onClick={() => onReply(comment.id)} className="text-xs text-gray-400 hover:text-blue-500">Reply</button>}
-          </div>
+    <div className="max-w-4xl mx-auto px-4 py-6">
+      {/* Search */}
+      <div className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] p-4 mb-6">
+        <div className="relative">
+          <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-[#E0E0E0]" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={e => setSearchQuery(e.target.value)}
+            placeholder="Search articles, tags, or authors..."
+            className="w-full bg-[#101114] border border-[#2A2D35] rounded-xl pl-12 pr-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+          />
         </div>
       </div>
-      {comment.replies && comment.replies.length > 0 && !isReply && (
-        <button onClick={() => setShowReplies(!showReplies)} className="text-blue-500 text-sm hover:underline pl-11 flex items-center gap-1">
-          {showReplies ? 'Hide' : `Show ${comment.replies.length}`} {comment.replies.length === 1 ? 'reply' : 'replies'}
+
+      {/* Tabs */}
+      <div className="flex gap-2 mb-6">
+        <button
+          onClick={() => setActiveTab('trending')}
+          className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+            activeTab === 'trending' ? 'bg-[#00A3FF] text-white' : 'bg-[#1A1D23] text-[#E0E0E0] hover:bg-[#252830]'
+          }`}
+        >
+          <TrendingUp className="w-4 h-4 inline mr-2" />
+          Trending
         </button>
-      )}
-      {showReplies && comment.replies?.map((reply) => <CommentItem key={reply.id} comment={reply} onLike={() => {}} onReply={() => {}} isReply />)}
-    </div>
-  );
-};
-
-// Single Post View
-const PostView = ({ postId, onBack }: { postId: string; onBack: () => void }) => {
-  const [post, setPost] = useState<Post | null>(null);
-  const [comments, setComments] = useState<Comment[]>([]);
-  const [newComment, setNewComment] = useState('');
-  const [replyTo, setReplyTo] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [currentUser, setCurrentUser] = useState<{ id: string; profile: Profile } | null>(null);
-
-  useEffect(() => {
-    const fetchData = async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (user) {
-        const { data: profile } = await supabase.from('profiles').select('*').eq('id', user.id).single();
-        setCurrentUser({ id: user.id, profile });
-      }
-      const { data: postData } = await supabase.from('posts').select('*, profiles(*)').eq('id', postId).single();
-      const { data: likesData } = await supabase.from('likes').select('id').eq('likeable_id', postId).eq('likeable_type', 'post');
-      const { data: bookmarksData } = await supabase.from('bookmarks').select('id').eq('post_id', postId);
-      if (postData && user) {
-        const { data: userLike } = await supabase.from('likes').select('id').eq('likeable_id', postId).eq('likeable_type', 'post').eq('user_id', user.id).maybeSingle();
-        const { data: userBookmark } = await supabase.from('bookmarks').select('id').eq('post_id', postId).eq('user_id', user.id).maybeSingle();
-        setPost({ ...postData, likes_count: likesData?.length || 0, comments_count: 0, is_liked: !!userLike, is_bookmarked: !!userBookmark } as Post);
-      } else if (postData) {
-        setPost({ ...postData, likes_count: likesData?.length || 0, comments_count: 0 } as Post);
-      }
-      const { data: commentsData } = await supabase.from('comments').select('*, profiles(*)').eq('post_id', postId).is('parent_id', null).order('created_at', { ascending: true });
-      if (commentsData) setComments(commentsData as Comment[]);
-      await supabase.from('posts').update({ views_count: (postData?.views_count || 0) + 1 }).eq('id', postId);
-      setLoading(false);
-    };
-    fetchData();
-  }, [postId]);
-
-  const handleAddComment = async (parentId?: string) => {
-    if (!newComment.trim() || !currentUser) return;
-    const { data } = await supabase.from('comments').insert({ post_id: postId, user_id: currentUser.id, content: newComment.trim(), parent_id: parentId || null }).select('*, profiles(*)').single();
-    if (data) {
-      if (parentId) {
-        setComments(comments.map(c => c.id === parentId ? { ...c, replies: [...(c.replies || []), data as Comment] } : c));
-      } else {
-        setComments([...comments, data as Comment]);
-      }
-      setNewComment('');
-      setReplyTo(null);
-    }
-  };
-
-  const handleLike = async () => {
-    if (!post || !currentUser) return;
-    if (post.is_liked) {
-      await supabase.from('likes').delete().eq('user_id', currentUser.id).eq('likeable_id', post.id).eq('likeable_type', 'post');
-      setPost({ ...post, is_liked: false, likes_count: (post.likes_count || 0) - 1 });
-    } else {
-      await supabase.from('likes').insert({ user_id: currentUser.id, likeable_id: post.id, likeable_type: 'post' });
-      setPost({ ...post, is_liked: true, likes_count: (post.likes_count || 0) + 1 });
-      await supabase.from('notifications').insert({ user_id: post.user_id, actor_id: currentUser.id, type: 'like', post_id: post.id });
-    }
-  };
-
-  const handleBookmark = async () => {
-    if (!post || !currentUser) return;
-    if (post.is_bookmarked) {
-      await supabase.from('bookmarks').delete().eq('user_id', currentUser.id).eq('post_id', post.id);
-      setPost({ ...post, is_bookmarked: false });
-    } else {
-      await supabase.from('bookmarks').insert({ user_id: currentUser.id, post_id: post.id });
-      setPost({ ...post, is_bookmarked: true });
-    }
-  };
-
-  if (loading) return <div className="flex items-center justify-center min-h-[60vh]"><LoadingSpinner size="lg" /></div>;
-  if (!post) return <div className="text-center py-12"><p className="text-gray-500">Post not found</p><button onClick={onBack} className="mt-4 text-blue-500 hover:underline">Go back</button></div>;
-
-  return (
-    <div className="max-w-3xl mx-auto">
-      <button onClick={onBack} className="flex items-center gap-2 text-gray-600 hover:text-gray-900 mb-6 transition-colors"><ArrowLeft size={20} />Back to feed</button>
-      <article className="bg-white rounded-xl shadow-sm overflow-hidden">
-        <div className="p-6">
-          <div className="flex items-center gap-3 mb-4">
-            <Avatar src={post.profiles.avatar_url} username={post.profiles.username} size="lg" />
-            <div>
-              <div className="font-bold text-xl text-gray-900">{post.profiles.display_name || post.profiles.username}</div>
-              <div className="text-gray-500">@{post.profiles.username}</div>
-            </div>
-          </div>
-          {post.title && <h1 className="text-3xl font-bold text-gray-900 mb-4">{post.title}</h1>}
-          <div className="prose prose-lg max-w-none mb-4"><p className="text-gray-700 whitespace-pre-wrap leading-relaxed">{post.content}</p></div>
-          {post.image_url && <img src={post.image_url} alt="" className="rounded-lg w-full max-h-[500px] object-cover mb-4" />}
-          {post.tags && post.tags.length > 0 && (
-            <div className="flex flex-wrap gap-2 mb-4">{post.tags.map((tag, i) => <span key={i} className="px-3 py-1 bg-blue-50 text-blue-600 text-sm rounded-full">#{tag}</span>)}</div>
-          )}
-          <div className="flex items-center gap-2 text-gray-500 text-sm border-t border-gray-100 pt-4">
-            <Clock size={14} />
-            {new Date(post.created_at).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}
-            <span className="mx-2">·</span>
-            <Eye size={14} />{post.views_count} views
-          </div>
-          <div className="flex items-center gap-6 py-4 border-t border-gray-100 mt-4">
-            <button onClick={handleLike} className={`flex items-center gap-2 transition-colors ${post.is_liked ? 'text-red-500' : 'text-gray-500 hover:text-red-500'}`}>
-              <Heart size={22} fill={post.is_liked ? 'currentColor' : 'none'} /><span className="font-medium">{post.likes_count || 0}</span>
-            </button>
-            <button onClick={handleBookmark} className={`flex items-center gap-2 transition-colors ${post.is_bookmarked ? 'text-blue-500' : 'text-gray-500 hover:text-blue-500'}`}>
-              <Bookmark size={22} fill={post.is_bookmarked ? 'currentColor' : 'none'} /><span className="font-medium">Save</span>
-            </button>
-            <button className="flex items-center gap-2 text-gray-500 hover:text-green-500 transition-colors"><Share2 size={22} /><span className="font-medium">Share</span></button>
-          </div>
-        </div>
-      </article>
-      <div className="bg-white rounded-xl shadow-sm mt-6 p-6">
-        <h3 className="font-bold text-lg mb-4 flex items-center gap-2"><MessageCircle size={20} />Comments ({comments.length})</h3>
-        <div className="flex gap-3 mb-6">
-          <Avatar src={currentUser?.profile.avatar_url || null} username={currentUser?.profile.username || 'user'} size="sm" />
-          <div className="flex-1">
-            <textarea value={newComment} onChange={(e) => setNewComment(e.target.value)} placeholder={replyTo ? 'Write a reply...' : 'Write a comment...'} className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent resize-none h-20 text-sm" />
-            <div className="flex justify-between items-center mt-2">
-              {replyTo && <button onClick={() => setReplyTo(null)} className="text-sm text-gray-500 hover:text-gray-700">Cancel reply</button>}
-              <button onClick={() => handleAddComment(replyTo || undefined)} disabled={!newComment.trim()} className="ml-auto px-4 py-2 bg-blue-500 text-white rounded-lg text-sm font-medium hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex items-center gap-2">
-                <Send size={14} />{replyTo ? 'Reply' : 'Comment'}
-              </button>
-            </div>
-          </div>
-        </div>
-        <div className="divide-y divide-gray-100">
-          {comments.map((comment) => <CommentItem key={comment.id} comment={comment} onLike={() => {}} onReply={(id) => setReplyTo(id)} />)}
-        </div>
+        <button
+          onClick={() => setActiveTab('latest')}
+          className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+            activeTab === 'latest' ? 'bg-[#00A3FF] text-white' : 'bg-[#1A1D23] text-[#E0E0E0] hover:bg-[#252830]'
+          }`}
+        >
+          <Clock className="w-4 h-4 inline mr-2" />
+          Latest
+        </button>
       </div>
+
+      {/* Articles */}
+      {sortedArticles.length === 0 ? (
+        <div className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] p-12 text-center">
+          <Search className="w-12 h-12 text-[#E0E0E0] mx-auto mb-4" />
+          <h2 className="text-xl font-semibold text-white mb-2">No articles found</h2>
+          <p className="text-[#E0E0E0]">
+            {searchQuery ? 'Try a different search term' : 'Be the first to publish an article!'}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {sortedArticles.map(article => (
+            <ArticleCard
+              key={article.id}
+              article={article}
+              onClick={() => onNavigateToArticle(article.id)}
+              onAuthorClick={() => onNavigateToUser(article.author_id)}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 };
 
-// Profile View
-const ProfileView = ({ profileId, currentUserId, onBack }: { profileId: string; currentUserId: string; onBack?: () => void }) => {
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [followersCount, setFollowersCount] = useState(0);
-  const [followingCount, setFollowingCount] = useState(0);
-  const [isFollowing, setIsFollowing] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'posts' | 'about'>('posts');
+// ============================================================================
+// CREATE VIEW COMPONENT
+// ============================================================================
 
-  useEffect(() => {
-    const fetchData = async () => {
-      const { data: profileData } = await supabase.from('profiles').select('*').eq('id', profileId).single();
-      if (profileData) {
-        setProfile(profileData as Profile);
-        const { data: postsData } = await supabase.from('posts').select('*, profiles(*)').eq('user_id', profileId).order('created_at', { ascending: false });
-        setPosts((postsData || []) as Post[]);
-        const { count: followers } = await supabase.from('follows').select('id', { count: 'exact', head: true }).eq('following_id', profileId);
-        const { count: following } = await supabase.from('follows').select('id', { count: 'exact', head: true }).eq('follower_id', profileId);
-        setFollowersCount(followers || 0);
-        setFollowingCount(following || 0);
-        const { data: followData } = await supabase.from('follows').select('id').eq('follower_id', currentUserId).eq('following_id', profileId).maybeSingle();
-        setIsFollowing(!!followData);
+interface CreateViewProps {
+  user: Profile | null;
+  onCreateArticle: (title: string, content: string, tags: string[], coverImage: string) => Promise<string | undefined>;
+  onNavigateToArticle: (id: string) => void;
+  setActiveView: (view: any) => void;
+}
+
+const CreateView: React.FC<CreateViewProps> = ({ user, onCreateArticle, onNavigateToArticle, setActiveView }) => {
+  const [title, setTitle] = useState('');
+  const [content, setContent] = useState('');
+  const [tags, setTags] = useState('');
+  const [coverImage, setCoverImage] = useState('');
+  const [preview, setPreview] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const insertMarkdown = (syntax: string) => {
+    if (!textareaRef.current) return;
+    const start = textareaRef.current.selectionStart;
+    const end = textareaRef.current.selectionEnd;
+    const selected = content.substring(start, end);
+    const newContent = content.substring(0, start) + syntax.replace('{}', selected) + content.substring(end);
+    setContent(newContent);
+  };
+
+  const handleSubmit = async () => {
+    if (!title.trim() || !content.trim()) {
+      setError('Title and content are required');
+      return;
+    }
+
+    setError('');
+    setLoading(true);
+
+    try {
+      const tagArray = tags.split(',').map(t => t.trim()).filter(Boolean);
+      const articleId = await onCreateArticle(title.trim(), content.trim(), tagArray, coverImage.trim());
+
+      if (articleId) {
+        setTitle('');
+        setContent('');
+        setTags('');
+        setCoverImage('');
+        onNavigateToArticle(articleId);
       }
+    } catch (err: any) {
+      setError(err.message || 'Failed to publish article');
+    } finally {
       setLoading(false);
-    };
-    fetchData();
-  }, [profileId, currentUserId]);
-
-  const handleFollow = async () => {
-    if (isFollowing) {
-      await supabase.from('follows').delete().eq('follower_id', currentUserId).eq('following_id', profileId);
-      setIsFollowing(false);
-      setFollowersCount((c) => c - 1);
-    } else {
-      await supabase.from('follows').insert({ follower_id: currentUserId, following_id: profileId });
-      setIsFollowing(true);
-      setFollowersCount((c) => c + 1);
-      await supabase.from('notifications').insert({ user_id: profileId, actor_id: currentUserId, type: 'follow' });
     }
   };
 
-  if (loading) return <div className="flex items-center justify-center min-h-[60vh]"><LoadingSpinner size="lg" /></div>;
-  if (!profile) return null;
-  const isOwnProfile = profileId === currentUserId;
-
   return (
-    <div className="max-w-4xl mx-auto">
-      {onBack && <button onClick={onBack} className="flex items-center gap-2 text-gray-600 hover:text-gray-900 mb-6 transition-colors"><ArrowLeft size={20} />Back</button>}
-      <div className="bg-white rounded-xl shadow-sm overflow-hidden">
-        <div className="h-32 bg-gradient-to-r from-blue-500 via-purple-500 to-pink-500" />
-        <div className="px-6 pb-6">
-          <div className="flex items-end justify-between -mt-12">
-            <Avatar src={profile.avatar_url} username={profile.username} size="xl" />
-            <div className="mb-4 flex gap-3">
-              {isOwnProfile ? (
-                <button className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 transition-colors"><Settings size={18} /></button>
-              ) : (
-                <button onClick={handleFollow} className={`px-6 py-2 rounded-lg font-medium transition-all ${isFollowing ? 'bg-gray-100 text-gray-700 hover:bg-gray-200' : 'bg-gradient-to-r from-blue-500 to-purple-600 text-white hover:from-blue-600 hover:to-purple-700'}`}>
-                  {isFollowing ? 'Following' : 'Follow'}
+    <div className="max-w-4xl mx-auto px-4 py-6">
+      <div className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] overflow-hidden">
+        <div className="p-6 border-b border-[#2A2D35]">
+          <h1 className="text-2xl font-bold text-white mb-1">Create New Article</h1>
+          <p className="text-sm text-[#E0E0E0]">Share your thoughts with the world</p>
+        </div>
+
+        <div className="p-6 space-y-6">
+          <div>
+            <label className="block text-sm text-[#E0E0E0] mb-2">Title</label>
+            <input
+              type="text"
+              value={title}
+              onChange={e => setTitle(e.target.value)}
+              className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+              placeholder="Your article title..."
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm text-[#E0E0E0] mb-2">Cover Image URL (optional)</label>
+            <input
+              type="text"
+              value={coverImage}
+              onChange={e => setCoverImage(e.target.value)}
+              className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+              placeholder="https://images.unsplash.com/..."
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-sm text-[#E0E0E0]">Content (Markdown supported)</label>
+              <div className="flex gap-1">
+                <button
+                  type="button"
+                  onClick={() => insertMarkdown('**{}**')}
+                  className="p-1.5 rounded text-[#E0E0E0] hover:text-white hover:bg-[#252830] transition-colors"
+                  title="Bold"
+                >
+                  <Bold className="w-4 h-4" />
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => insertMarkdown('*{}*')}
+                  className="p-1.5 rounded text-[#E0E0E0] hover:text-white hover:bg-[#252830] transition-colors"
+                  title="Italic"
+                >
+                  <Italic className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => insertMarkdown('`{}`')}
+                  className="p-1.5 rounded text-[#E0E0E0] hover:text-white hover:bg-[#252830] transition-colors"
+                  title="Code"
+                >
+                  <Code className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => insertMarkdown('> {}')}
+                  className="p-1.5 rounded text-[#E0E0E0] hover:text-white hover:bg-[#252830] transition-colors"
+                  title="Quote"
+                >
+                  <Quote className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => insertMarkdown('- {}')}
+                  className="p-1.5 rounded text-[#E0E0E0] hover:text-white hover:bg-[#252830] transition-colors"
+                  title="List"
+                >
+                  <List className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => insertMarkdown('[{}](url)')}
+                  className="p-1.5 rounded text-[#E0E0E0] hover:text-white hover:bg-[#252830] transition-colors"
+                  title="Link"
+                >
+                  <Link className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreview(!preview)}
+                  className={`p-1.5 rounded transition-colors ${
+                    preview ? 'text-[#00A3FF] bg-[#00A3FF]/20' : 'text-[#E0E0E0] hover:text-white hover:bg-[#252830]'
+                  }`}
+                  title="Preview"
+                >
+                  <Eye className="w-4 h-4" />
+                </button>
+              </div>
             </div>
+
+            {preview ? (
+              <div
+                className="min-h-[400px] bg-[#101114] border border-[#2A2D35] rounded-lg p-4 prose prose-invert max-w-none"
+                dangerouslySetInnerHTML={{
+                  __html: renderMarkdown(content) || '<p class="text-[#E0E0E0]">Preview will appear here...</p>'
+                }}
+              />
+            ) : (
+              <textarea
+                ref={textareaRef}
+                value={content}
+                onChange={e => setContent(e.target.value)}
+                className="w-full min-h-[400px] bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors resize-none font-mono text-sm"
+                placeholder="Write your article in Markdown...
+
+# Heading
+**Bold text**
+*Italic text*
+- List item
+> Quote
+`code`"
+              />
+            )}
           </div>
-          <div className="mt-4">
-            <h1 className="text-2xl font-bold text-gray-900">{profile.display_name || profile.username}</h1>
-            <p className="text-gray-500">@{profile.username}</p>
-            {profile.bio && <p className="text-gray-700 mt-3">{profile.bio}</p>}
-            <div className="flex flex-wrap gap-4 mt-3 text-sm text-gray-500">
-              {profile.location && <span>{profile.location}</span>}
-              {profile.website && <a href={profile.website} target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline flex items-center gap-1"><ExternalLink size={14} />Website</a>}
-            </div>
-            <div className="flex gap-6 mt-4 text-sm">
-              <span><strong className="text-gray-900">{posts.length}</strong> <span className="text-gray-500">posts</span></span>
-              <span><strong className="text-gray-900">{followersCount}</strong> <span className="text-gray-500">followers</span></span>
-              <span><strong className="text-gray-900">{followingCount}</strong> <span className="text-gray-500">following</span></span>
-            </div>
+
+          <div>
+            <label className="block text-sm text-[#E0E0E0] mb-2">Tags (comma separated)</label>
+            <input
+              type="text"
+              value={tags}
+              onChange={e => setTags(e.target.value)}
+              className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white focus:outline-none focus:border-[#00A3FF] transition-colors"
+              placeholder="React, TypeScript, Tutorial"
+            />
           </div>
-          <div className="flex border-b border-gray-200 mt-6">
-            <button onClick={() => setActiveTab('posts')} className={`px-4 py-3 font-medium text-sm transition-colors border-b-2 ${activeTab === 'posts' ? 'text-blue-600 border-blue-600' : 'text-gray-500 border-transparent hover:text-gray-700'}`}>Posts</button>
-            <button onClick={() => setActiveTab('about')} className={`px-4 py-3 font-medium text-sm transition-colors border-b-2 ${activeTab === 'about' ? 'text-blue-600 border-blue-600' : 'text-gray-500 border-transparent hover:text-gray-700'}`}>About</button>
+
+          {error && <p className="text-red-400 text-sm">{error}</p>}
+
+          <div className="flex gap-3 justify-end pt-4 border-t border-[#2A2D35]">
+            <Button variant="secondary" onClick={() => setActiveView('home')}>
+              Cancel
+            </Button>
+            <Button onClick={handleSubmit} loading={loading} disabled={!title.trim() || !content.trim()}>
+              Publish Article
+            </Button>
           </div>
         </div>
       </div>
-      {activeTab === 'posts' && (
-        <div className="mt-6 space-y-4">
-          {posts.map((post) => <PostCard key={post.id} post={post} onLike={() => {}} onBookmark={() => {}} onDelete={() => {}} onEdit={() => {}} onComment={() => {}} onClick={() => {}} />)}
-          {posts.length === 0 && <div className="bg-white rounded-xl p-12 text-center"><p className="text-gray-500">No posts yet</p></div>}
-        </div>
-      )}
     </div>
   );
 };
 
-// Notifications View
-const NotificationsView = ({ userId, onBack }: { userId: string; onBack: () => void }) => {
+// ============================================================================
+// NOTIFICATIONS VIEW COMPONENT
+// ============================================================================
+
+interface NotificationsViewProps {
+  user: Profile | null;
+  onNavigateToUser: (id: string) => void;
+  onNavigateToArticle: (id: string) => void;
+}
+
+const NotificationsView: React.FC<NotificationsViewProps> = ({ user, onNavigateToUser, onNavigateToArticle }) => {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const fetchNotifications = async () => {
-      const { data } = await supabase.from('notifications').select('*, actor:profiles!notifications_actor_id_fkey(*), post:posts(*)').eq('user_id', userId).order('created_at', { ascending: false }).limit(50);
-      if (data) {
-        setNotifications(data as Notification[]);
-        await supabase.from('notifications').update({ read: true }).eq('user_id', userId);
-      }
-      setLoading(false);
-    };
-    fetchNotifications();
-  }, [userId]);
-
-  const getNotificationText = (n: Notification) => {
-    switch (n.type) {
-      case 'like': return ' liked your post';
-      case 'comment': return ' commented on your post';
-      case 'follow': return ' started following you';
-      case 'mention': return ' mentioned you in a post';
-      default: return '';
+    if (user) {
+      fetchNotifications();
     }
-  };
-
-  if (loading) return <div className="flex items-center justify-center min-h-[60vh]"><LoadingSpinner size="lg" /></div>;
-
-  return (
-    <div className="max-w-2xl mx-auto">
-      <button onClick={onBack} className="flex items-center gap-2 text-gray-600 hover:text-gray-900 mb-6 transition-colors"><ArrowLeft size={20} />Back</button>
-      <div className="bg-white rounded-xl shadow-sm overflow-hidden">
-        <h2 className="text-xl font-bold p-6 border-b border-gray-100">Notifications</h2>
-        {notifications.length === 0 ? (
-          <div className="p-12 text-center text-gray-500">No notifications yet</div>
-        ) : (
-          <div className="divide-y divide-gray-100">
-            {notifications.map((n) => (
-              <div key={n.id} className={`flex items-center gap-4 p-4 hover:bg-gray-50 transition-colors ${!n.read ? 'bg-blue-50/50' : ''}`}>
-                <Avatar src={n.actor.avatar_url} username={n.actor.username} />
-                <div className="flex-1">
-                  <p className="text-gray-900"><span className="font-semibold">{n.actor.display_name || n.actor.username}</span><span className="text-gray-600">{getNotificationText(n)}</span></p>
-                  <p className="text-sm text-gray-500">{timeAgo(n.created_at)}</p>
-                </div>
-                {!n.read && <div className="w-2 h-2 bg-blue-500 rounded-full" />}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
-// Explore View
-const ExploreView = ({ onBack, onPostClick }: { onBack: () => void; onPostClick: (id: string) => void }) => {
-  const [trendingPosts, setTrendingPosts] = useState<Post[]>([]);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<Post[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [searching, setSearching] = useState(false);
-
-  useEffect(() => {
-    const fetchTrending = async () => {
-      const { data } = await supabase.from('posts').select('*, profiles(*)').order('views_count', { ascending: false }).limit(20);
-      if (data) {
-        const postsWithLikes = await Promise.all(data.map(async (post) => {
-          const { count } = await supabase.from('likes').select('id', { count: 'exact', head: true }).eq('likeable_id', post.id).eq('likeable_type', 'post');
-          return { ...post, likes_count: count || 0, comments_count: 0 };
-        }));
-        setTrendingPosts(postsWithLikes as Post[]);
-      }
-      setLoading(false);
-    };
-    fetchTrending();
-  }, []);
-
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!searchQuery.trim()) return;
-    setSearching(true);
-    const { data } = await supabase.from('posts').select('*, profiles(*)').or(`content.ilike.%${searchQuery}%,title.ilike.%${searchQuery}%`).limit(20);
-    if (data) setSearchResults(data as Post[]);
-    setSearching(false);
-  };
-
-  return (
-    <div className="max-w-3xl mx-auto">
-      <button onClick={onBack} className="flex items-center gap-2 text-gray-600 hover:text-gray-900 mb-6 transition-colors"><ArrowLeft size={20} />Back</button>
-      <form onSubmit={handleSearch} className="mb-8">
-        <div className="relative">
-          <Search size={20} className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Search posts..." className="w-full pl-12 pr-4 py-3 bg-white rounded-xl border border-gray-200 focus:ring-2 focus:ring-blue-500 focus:border-transparent" />
-        </div>
-      </form>
-      {searchResults.length > 0 ? (
-        <div className="space-y-4">
-          <h2 className="text-lg font-semibold flex items-center gap-2"><Search size={20} />Search Results</h2>
-          {searchResults.map((post) => <PostCard key={post.id} post={post} onLike={() => {}} onBookmark={() => {}} onDelete={() => {}} onEdit={() => {}} onComment={() => {}} onClick={() => onPostClick(post.id)} />)}
-        </div>
-      ) : searching ? (
-        <div className="flex justify-center"><LoadingSpinner /></div>
-      ) : (
-        <>
-          <h2 className="text-lg font-semibold flex items-center gap-2 mb-4"><TrendingUp size={20} />Trending Posts</h2>
-          {loading ? <div className="flex justify-center py-12"><LoadingSpinner size="lg" /></div> : (
-            <div className="space-y-4">
-              {trendingPosts.map((post) => <PostCard key={post.id} post={post} onLike={() => {}} onBookmark={() => {}} onDelete={() => {}} onEdit={() => {}} onComment={() => {}} onClick={() => onPostClick(post.id)} />)}
-            </div>
-          )}
-        </>
-      )}
-    </div>
-  );
-};
-
-// Bookmarks View
-const BookmarksView = ({ userId, onBack, onPostClick }: { userId: string; onBack: () => void; onPostClick: (id: string) => void }) => {
-  const [bookmarks, setBookmarks] = useState<Post[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    const fetchBookmarks = async () => {
-      const { data: bookmarksData } = await supabase.from('bookmarks').select('post_id').eq('user_id', userId);
-      if (bookmarksData && bookmarksData.length > 0) {
-        const postIds = bookmarksData.map((b) => b.post_id);
-        const { data: postsData } = await supabase.from('posts').select('*, profiles(*)').in('id', postIds);
-        if (postsData) setBookmarks(postsData as Post[]);
-      }
-      setLoading(false);
-    };
-    fetchBookmarks();
-  }, [userId]);
-
-  return (
-    <div className="max-w-3xl mx-auto">
-      <button onClick={onBack} className="flex items-center gap-2 text-gray-600 hover:text-gray-900 mb-6 transition-colors"><ArrowLeft size={20} />Back</button>
-      <div className="bg-white rounded-xl shadow-sm overflow-hidden mb-6">
-        <div className="p-6 border-b border-gray-100"><h2 className="text-xl font-bold flex items-center gap-2"><Bookmark size={22} />Your Bookmarks</h2></div>
-      </div>
-      {loading ? <div className="flex justify-center py-12"><LoadingSpinner size="lg" /></div> : bookmarks.length === 0 ? (
-        <div className="bg-white rounded-xl p-12 text-center"><Bookmark size={48} className="mx-auto text-gray-300 mb-4" /><p className="text-gray-500">No bookmarks yet</p><p className="text-gray-400 text-sm mt-1">Save posts to read later</p></div>
-      ) : (
-        <div className="space-y-4">{bookmarks.map((post) => <PostCard key={post.id} post={post} onLike={() => {}} onBookmark={() => {}} onDelete={() => {}} onEdit={() => {}} onComment={() => {}} onClick={() => onPostClick(post.id)} />)}</div>
-      )}
-    </div>
-  );
-};
-
-// Who to Follow Component
-const WhoToFollow = ({ currentUserId, onUserClick }: { currentUserId: string; onUserClick: (id: string) => void }) => {
-  const [suggestions, setSuggestions] = useState<Profile[]>([]);
-  const [followStates, setFollowStates] = useState<Record<string, boolean>>({});
-
-  useEffect(() => {
-    const fetchSuggestions = async () => {
-      const { data: following } = await supabase.from('follows').select('following_id').eq('follower_id', currentUserId);
-      const followingIds = following?.map((f) => f.following_id) || [];
-      followingIds.push(currentUserId);
-      const { data } = await supabase.from('profiles').select('*').not('id', 'in', `(${followingIds.join(',')})`).limit(5);
-      if (data) {
-        setSuggestions(data as Profile[]);
-        const states: Record<string, boolean> = {};
-        data.forEach((p) => (states[p.id] = false));
-        setFollowStates(states);
-      }
-    };
-    fetchSuggestions();
-  }, [currentUserId]);
-
-  const handleFollow = async (userId: string) => {
-    if (followStates[userId]) {
-      await supabase.from('follows').delete().eq('follower_id', currentUserId).eq('following_id', userId);
-    } else {
-      await supabase.from('follows').insert({ follower_id: currentUserId, following_id: userId });
-      await supabase.from('notifications').insert({ user_id: userId, actor_id: currentUserId, type: 'follow' });
-    }
-    setFollowStates({ ...followStates, [userId]: !followStates[userId] });
-  };
-
-  return (
-    <div className="space-y-3">
-      {suggestions.map((user) => (
-        <div key={user.id} className="flex items-center gap-3">
-          <button onClick={() => onUserClick(user.id)} className="flex items-center gap-2 flex-1 min-w-0 hover:opacity-80 transition-opacity">
-            <Avatar src={user.avatar_url} username={user.username} size="sm" />
-            <div className="text-left min-w-0">
-              <p className="font-medium text-sm text-gray-900 truncate">{user.display_name || user.username}</p>
-              <p className="text-xs text-gray-500 truncate">@{user.username}</p>
-            </div>
-          </button>
-          <button onClick={() => handleFollow(user.id)} className={`px-3 py-1 rounded-full text-xs font-medium transition-all ${followStates[user.id] ? 'bg-gray-100 text-gray-600' : 'bg-blue-500 text-white hover:bg-blue-600'}`}>
-            {followStates[user.id] ? 'Following' : 'Follow'}
-          </button>
-        </div>
-      ))}
-      {suggestions.length === 0 && <p className="text-sm text-gray-500 text-center py-4">No suggestions available</p>}
-    </div>
-  );
-};
-
-// ===== MAIN APP =====
-function App() {
-  const [user, setUser] = useState<User | null>(null);
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [session, setSession] = useState<Session | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [view, setView] = useState<'feed' | 'explore' | 'notifications' | 'bookmarks' | 'profile' | 'post' | 'user'>('feed');
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [selectedPostId, setSelectedPostId] = useState<string | null>(null);
-  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
-  const [showCreatePost, setShowCreatePost] = useState(false);
-  const [editPost, setEditPost] = useState<Post | null>(null);
-  const [unreadNotifications, setUnreadNotifications] = useState(0);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-
-  useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setUser(session?.user ?? null);
-      if (session?.user) {
-        fetchProfile(session.user.id);
-      } else {
-        setLoading(false);
-      }
-    });
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-      setUser(session?.user ?? null);
-      if (session?.user) {
-        fetchProfile(session.user.id);
-      } else {
-        setProfile(null);
-        setLoading(false);
-      }
-    });
-    return () => subscription.unsubscribe();
-  }, []);
-
-  useEffect(() => {
-    if (user && view === 'feed') fetchPosts();
-  }, [user, view]);
-
-  useEffect(() => {
-    if (user) fetchUnreadNotifications();
   }, [user]);
 
-  const fetchProfile = async (userId: string) => {
-    const { data } = await supabase.from('profiles').select('*').eq('id', userId).single();
-    setProfile(data as Profile);
-    setLoading(false);
-  };
-
-  const fetchUnreadNotifications = async () => {
+  const fetchNotifications = async () => {
     if (!user) return;
-    const { count } = await supabase.from('notifications').select('id', { count: 'exact', head: true }).eq('user_id', user.id).eq('read', false);
-    setUnreadNotifications(count || 0);
-  };
 
-  const fetchPosts = async () => {
-    const { data: followsData } = await supabase.from('follows').select('following_id').eq('follower_id', user?.id);
-    const followingIds = followsData?.map((f) => f.following_id) || [];
-    if (user) followingIds.push(user.id);
-    let postsData;
-    if (followingIds.length > 0) {
-      const { data } = await supabase.from('posts').select('*, profiles(*)').in('user_id', followingIds).order('created_at', { ascending: false }).limit(50);
-      postsData = data;
-    } else {
-      const { data } = await supabase.from('posts').select('*, profiles(*)').order('created_at', { ascending: false }).limit(50);
-      postsData = data;
-    }
-    if (postsData) {
-      const postsWithCounts = await Promise.all(postsData.map(async (post) => {
-        const { count: likesCount } = await supabase.from('likes').select('id', { count: 'exact', head: true }).eq('likeable_id', post.id).eq('likeable_type', 'post');
-        const { count: commentsCount } = await supabase.from('comments').select('id', { count: 'exact', head: true }).eq('post_id', post.id);
-        const { data: userLike } = await supabase.from('likes').select('id').eq('likeable_id', post.id).eq('likeable_type', 'post').eq('user_id', user?.id).maybeSingle();
-        const { data: userBookmark } = await supabase.from('bookmarks').select('id').eq('post_id', post.id).eq('user_id', user?.id).maybeSingle();
-        return { ...post, likes_count: likesCount || 0, comments_count: commentsCount || 0, is_liked: !!userLike, is_bookmarked: !!userBookmark };
-      }));
-      setPosts(postsWithCounts as Post[]);
-    }
-  };
+    try {
+      const { data, error } = await supabase
+        .from('notifications')
+        .select(`
+          *,
+          from_user:users!notifications_from_user_id_fkey(*),
+          article:articles(*)
+        `)
+        .eq('to_user_id', user.id)
+        .order('created_at', { ascending: false })
+        .limit(50);
 
-  const handleSignOut = async () => await supabase.auth.signOut();
+      if (!error && data) {
+        setNotifications(data);
 
-  const handleLike = async (post: Post) => {
-    if (!user || !profile) return;
-    const postIndex = posts.findIndex((p) => p.id === post.id);
-    if (postIndex === -1) return;
-    if (posts[postIndex].is_liked) {
-      await supabase.from('likes').delete().eq('user_id', user.id).eq('likeable_id', post.id).eq('likeable_type', 'post');
-      setPosts(posts.map((p, i) => i === postIndex ? { ...p, is_liked: false, likes_count: (p.likes_count || 0) - 1 } : p));
-    } else {
-      await supabase.from('likes').insert({ user_id: user.id, likeable_id: post.id, likeable_type: 'post' });
-      setPosts(posts.map((p, i) => i === postIndex ? { ...p, is_liked: true, likes_count: (p.likes_count || 0) + 1 } : p));
-      if (post.user_id !== user.id) await supabase.from('notifications').insert({ user_id: post.user_id, actor_id: user.id, type: 'like', post_id: post.id });
+        // Mark as read
+        await supabase
+          .from('notifications')
+          .update({ read: true })
+          .eq('to_user_id', user.id)
+          .eq('read', false);
+      }
+    } catch (error) {
+      console.error('Failed to fetch notifications:', error);
+    } finally {
+      setLoading(false);
     }
   };
 
-  const handleBookmark = async (post: Post) => {
+  const getNotificationText = (notif: Notification) => {
+    switch (notif.type) {
+      case 'follow':
+        return (
+          <span>
+            <strong className="text-white">{notif.from_user?.display_name}</strong>
+            <span className="text-[#E0E0E0]"> started following you</span>
+          </span>
+        );
+      case 'like':
+        return (
+          <span>
+            <strong className="text-white">{notif.from_user?.display_name}</strong>
+            <span className="text-[#E0E0E0]"> liked your article "</span>
+            <strong className="text-white">{notif.article?.title}</strong>
+            <span className="text-[#E0E0E0]">"</span>
+          </span>
+        );
+      case 'comment':
+        return (
+          <span>
+            <strong className="text-white">{notif.from_user?.display_name}</strong>
+            <span className="text-[#E0E0E0]"> commented on your article "</span>
+            <strong className="text-white">{notif.article?.title}</strong>
+            <span className="text-[#E0E0E0]">"</span>
+          </span>
+        );
+      case 'bookmark':
+        return (
+          <span>
+            <strong className="text-white">{notif.from_user?.display_name}</strong>
+            <span className="text-[#E0E0E0]"> bookmarked your article "</span>
+            <strong className="text-white">{notif.article?.title}</strong>
+            <span className="text-[#E0E0E0]">"</span>
+          </span>
+        );
+      default:
+        return null;
+    }
+  };
+
+  const handleClick = (notif: Notification) => {
+    if (notif.type === 'follow') {
+      onNavigateToUser(notif.from_user_id);
+    } else if (notif.article_id) {
+      onNavigateToArticle(notif.article_id);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl mx-auto px-4 py-6">
+      <div className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] overflow-hidden">
+        <div className="p-6 border-b border-[#2A2D35]">
+          <h1 className="text-2xl font-bold text-white">Notifications</h1>
+        </div>
+
+        <div className="divide-y divide-[#2A2D35]">
+          {loading ? (
+            <div className="p-12 text-center">
+              <RefreshCw className="w-8 h-8 text-[#00A3FF] animate-spin mx-auto" />
+            </div>
+          ) : notifications.length === 0 ? (
+            <div className="p-12 text-center">
+              <Bell className="w-12 h-12 text-[#E0E0E0] mx-auto mb-4" />
+              <p className="text-[#E0E0E0]">No notifications yet</p>
+            </div>
+          ) : (
+            notifications.map(notif => (
+              <button
+                key={notif.id}
+                onClick={() => handleClick(notif)}
+                className={`w-full flex items-start gap-4 p-4 hover:bg-[#252830] transition-colors text-left ${
+                  !notif.read ? 'bg-[#00A3FF]/5' : ''
+                }`}
+              >
+                <Avatar
+                  src={notif.from_user?.avatar_url || null}
+                  alt={notif.from_user?.display_name || 'User'}
+                  size="md"
+                />
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm">{getNotificationText(notif)}</p>
+                  <p className="text-xs text-[#E0E0E0]/60 mt-1">
+                    {formatRelativeTime(notif.created_at)}
+                  </p>
+                </div>
+                {!notif.read && <div className="w-2 h-2 rounded-full bg-[#00A3FF] mt-2" />}
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ============================================================================
+// PROFILE VIEW COMPONENT
+// ============================================================================
+
+interface ProfileViewProps {
+  user: Profile | null;
+  onUpdateProfile: (updates: Partial<Profile>) => Promise<void>;
+  onNavigateToArticle: (id: string) => void;
+  onSignOut: () => void;
+}
+
+const ProfileView: React.FC<ProfileViewProps> = ({ user, onUpdateProfile, onNavigateToArticle, onSignOut }) => {
+  const [editing, setEditing] = useState(false);
+  const [displayName, setDisplayName] = useState('');
+  const [bio, setBio] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [articles, setArticles] = useState<Article[]>([]);
+  const [stats, setStats] = useState({ followers: 0, following: 0, articles: 0 });
+
+  useEffect(() => {
+    if (user) {
+      setDisplayName(user.display_name);
+      setBio(user.bio);
+      fetchUserData();
+    }
+  }, [user]);
+
+  const fetchUserData = async () => {
     if (!user) return;
-    const postIndex = posts.findIndex((p) => p.id === post.id);
-    if (postIndex === -1) return;
-    if (posts[postIndex].is_bookmarked) {
-      await supabase.from('bookmarks').delete().eq('user_id', user.id).eq('post_id', post.id);
-      setPosts(posts.map((p, i) => i === postIndex ? { ...p, is_bookmarked: false } : p));
-    } else {
-      await supabase.from('bookmarks').insert({ user_id: user.id, post_id: post.id });
-      setPosts(posts.map((p, i) => i === postIndex ? { ...p, is_bookmarked: true } : p));
+
+    try {
+      // Fetch user's articles
+      const { data: articlesData } = await supabase
+        .from('articles')
+        .select('*')
+        .eq('author_id', user.id)
+        .eq('published', true)
+        .order('created_at', { ascending: false });
+
+      if (articlesData) {
+        setArticles(articlesData);
+      }
+
+      // Fetch follower/following counts
+      const [followersResult, followingResult] = await Promise.all([
+        supabase.from('follows').select('id', { count: 'exact' }).eq('following_id', user.id),
+        supabase.from('follows').select('id', { count: 'exact' }).eq('follower_id', user.id)
+      ]);
+
+      setStats({
+        followers: followersResult.count || 0,
+        following: followingResult.count || 0,
+        articles: articlesData?.length || 0
+      });
+    } catch (error) {
+      console.error('Failed to fetch user data:', error);
     }
   };
 
-  const handleDeletePost = async (post: Post) => {
-    if (!user || post.user_id !== user.id || !confirm('Delete this post?')) return;
-    await supabase.from('posts').delete().eq('id', post.id);
-    setPosts(posts.filter((p) => p.id !== post.id));
-  ... (8 KB left)
+  const handleSave = async () => {
+    if (!user) return;
+
+    setLoading(true);
+    try {
+      await onUpdateProfile({ display_name: displayName, bio });
+      setEditing(false);
+    } catch (error) {
+      console.error('Failed to update profile:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (!user) return null;
+
+  return (
+    <div className="max-w-4xl mx-auto px-4 py-6">
+      <div className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] overflow-hidden">
+        <div className="h-32 bg-gradient-to-r from-[#00A3FF]/20 to-[#00A3FF]/5" />
+
+        <div className="p-6 -mt-16">
+          <div className="flex flex-col md:flex-row items-start gap-6">
+            <Avatar
+              src={user.avatar_url}
+              alt={user.display_name}
+              size="xl"
+              className="border-4 border-[#1A1D23]"
+            />
+
+            <div className="flex-1">
+              <div className="flex items-start justify-between">
+                <div>
+                  {editing ? (
+                    <input
+                      type="text"
+                      value={displayName}
+                      onChange={e => setDisplayName(e.target.value)}
+                      className="text-2xl font-bold text-white bg-[#101114] border border-[#2A2D35] rounded-lg px-3 py-1 focus:outline-none focus:border-[#00A3FF]"
+                    />
+                  ) : (
+                    <h1 className="text-2xl font-bold text-white">{user.display_name}</h1>
+                  )}
+                  <p className="text-[#E0E0E0]">@{user.username}</p>
+                </div>
+
+                {editing ? (
+                  <div className="flex gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                      <X className="w-4 h-4" />
+                    </Button>
+                    <Button size="sm" onClick={handleSave} loading={loading}>
+                      <Check className="w-4 h-4" />
+                    </Button>
+                  </div>
+                ) : (
+                  <Button size="sm" variant="secondary" onClick={() => setEditing(true)}>
+                    <Edit3 className="w-4 h-4" />
+                    Edit Profile
+                  </Button>
+                )}
+              </div>
+
+              {editing ? (
+                <textarea
+                  value={bio}
+                  onChange={e => setBio(e.target.value)}
+                  className="w-full mt-4 bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-[#E0E0E0] focus:outline-none focus:border-[#00A3FF] resize-none"
+                  rows={3}
+                  placeholder="Write something about yourself..."
+                />
+              ) : (
+                <p className="text-[#E0E0E0] mt-4">{user.bio || 'No bio yet'}</p>
+              )}
+
+              <div className="flex gap-6 mt-4">
+                <div>
+                  <span className="text-xl font-bold text-white">{stats.followers}</span>
+                  <span className="text-sm text-[#E0E0E0] ml-1">Followers</span>
+                </div>
+                <div>
+                  <span className="text-xl font-bold text-white">{stats.following}</span>
+                  <span className="text-sm text-[#E0E0E0] ml-1">Following</span>
+                </div>
+                <div>
+                  <span className="text-xl font-bold text-white">{stats.articles}</span>
+                  <span className="text-sm text-[#E0E0E0] ml-1">Articles</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="border-t border-[#2A2D35] p-6">
+          <h2 className="text-lg font-semibold text-white mb-4">Your Articles</h2>
+
+          {articles.length === 0 ? (
+            <div className="text-center py-12">
+              <FileText className="w-12 h-12 text-[#E0E0E0] mx-auto mb-4" />
+              <p className="text-[#E0E0E0] mb-4">You haven't published any articles yet</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {articles.map(article => (
+                <div
+                  key={article.id}
+                  onClick={() => onNavigateToArticle(article.id)}
+                  className="bg-[#101114] rounded-lg p-4 border border-[#2A2D35] hover:border-[#00A3FF]/50 cursor-pointer transition-colors"
+                >
+                  <h3 className="font-medium text-white mb-2 line-clamp-1">{article.title}</h3>
+                  <p className="text-sm text-[#E0E0E0]">{formatRelativeTime(article.created_at)}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ============================================================================
+// ARTICLE VIEW COMPONENT
+// ============================================================================
+
+interface ArticleViewProps {
+  user: Profile | null;
+  articleId: string;
+  onGoBack: () => void;
+  onNavigateToUser: (id: string) => void;
+  onToggleLike: (id: string) => void;
+  onToggleBookmark: (id: string) => void;
+  onAddComment: (articleId: string, content: string) => void;
+  onDeleteArticle: (id: string) => void;
+}
+
+const ArticleView: React.FC<ArticleViewProps> = ({
+  user,
+  articleId,
+  onGoBack,
+  onNavigateToUser,
+  onToggleLike,
+  onToggleBookmark,
+  onAddComment,
+  onDeleteArticle
+}) => {
+  const [article, setArticle] = useState<Article | null>(null);
+  const [comments, setComments] = useState<Comment[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [commentText, setCommentText] = useState('');
+  const [isLiked, setIsLiked] = useState(false);
+  const [isBookmarked, setIsBookmarked] = useState(false);
+
+  useEffect(() => {
+    fetchArticle();
+  }, [articleId, user]);
+
+  const fetchArticle = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('articles')
+        .select(`
+          *,
+          author:users!articles_author_id_fkey(*)
+        `)
+        .eq('id', articleId)
+        .single();
+
+      if (error) throw error;
+
+      if (data) {
+        setArticle(data);
+
+        // Fetch like/bookmark status
+        if (user) {
+          const [likeResult, bookmarkResult] = await Promise.all([
+            supabase.from('likes').select('id').eq('article_id', articleId).eq('user_id', user.id).single(),
+            supabase.from('bookmarks').select('id').eq('article_id', articleId).eq('user_id', user.id).single()
+          ]);
+
+          setIsLiked(!!likeResult.data);
+          setIsBookmarked(!!bookmarkResult.data);
+        }
+
+        // Fetch comments
+        const { data: commentsData } = await supabase
+          .from('comments')
+          .select(`
+            *,
+            author:users!comments_author_id_fkey(*)
+          `)
+          .eq('article_id', articleId)
+          .is('parent_id', null)
+          .order('created_at', { ascending: false });
+
+        if (commentsData) {
+          setComments(commentsData);
+        }
+      }
+    } catch (error) {
+      console.error('Failed to fetch article:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleAddComment = async () => {
+    if (!commentText.trim() || !user) return;
+
+    await onAddComment(articleId, commentText.trim());
+    setCommentText('');
+    fetchArticle();
+  };
+
+  const handleDelete = async () => {
+    if (confirm('Are you sure you want to delete this article?')) {
+      await onDeleteArticle(articleId);
+      onGoBack();
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#101114] flex items-center justify-center">
+        <RefreshCw className="w-8 h-8 text-[#00A3FF] animate-spin" />
+      </div>
+    );
+  }
+
+  if (!article) {
+    return (
+      <div className="max-w-4xl mx-auto px-4 py-6">
+        <button onClick={onGoBack} className="flex items-center gap-2 text-[#E0E0E0] hover:text-white mb-6">
+          <ArrowLeft className="w-4 h-4" />
+          Back
+        </button>
+        <div className="bg-[#1A1D23] rounded-2xl p-12 text-center">
+          <p className="text-[#E0E0E0]">Article not found</p>
+        </div>
+      </div>
+    );
+  }
+
+  const isOwner = user?.id === article.author_id;
+
+  return (
+    <div className="max-w-4xl mx-auto px-4 py-6">
+      <button
+        onClick={onGoBack}
+        className="flex items-center gap-2 text-[#E0E0E0] hover:text-white mb-6 transition-colors"
+      >
+        <ArrowLeft className="w-4 h-4" />
+        Back
+      </button>
+
+      <article className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] overflow-hidden">
+        {article.cover_image && (
+          <div className="relative h-64 md:h-96">
+            <img
+              src={article.cover_image}
+              alt={article.title}
+              className="w-full h-full object-cover"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#1A1D23] via-transparent to-transparent" />
+          </div>
+        )}
+
+        <div className="p-6 md:p-8" style={{ marginTop: article.cover_image ? '-4rem' : 0 }}>
+          <div className="flex items-center gap-4 mb-6">
+            <button onClick={() => onNavigateToUser(article.author_id)}>
+              <Avatar
+                src={article.author?.avatar_url || null}
+                alt={article.author?.display_name || 'Author'}
+                size="lg"
+                className="border-4 border-[#1A1D23] hover:opacity-80 transition-opacity"
+              />
+            </button>
+            <div>
+              <button
+                onClick={() => onNavigateToUser(article.author_id)}
+                className="text-lg font-semibold text-white hover:text-[#00A3FF] transition-colors"
+              >
+                {article.author?.display_name}
+              </button>
+              <p className="text-sm text-[#E0E0E0]">@{article.author?.username}</p>
+              <p className="text-xs text-[#E0E0E0]/60">{formatRelativeTime(article.created_at)}</p>
+            </div>
+
+            {isOwner && (
+              <div className="ml-auto flex gap-2">
+                <button
+                  onClick={handleDelete}
+                  className="p-2 rounded-lg bg-red-500/20 text-red-400 hover:bg-red-500/30 transition-colors"
+                >
+                  <Trash2 className="w-5 h-5" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          <h1 className="text-2xl md:text-3xl font-bold text-white mb-4">{article.title}</h1>
+
+          {article.tags && article.tags.length > 0 && (
+            <div className="flex flex-wrap gap-2 mb-6">
+              {article.tags.map(tag => (
+                <Badge key={tag} variant="primary">{tag}</Badge>
+              ))}
+            </div>
+          )}
+
+          <div
+            className="prose prose-invert max-w-none mb-8"
+            dangerouslySetInnerHTML={{ __html: renderMarkdown(article.content) }}
+          />
+
+          <div className="flex items-center justify-between border-t border-[#2A2D35] pt-6">
+            <div className="flex items-center gap-4">
+              <button
+                onClick={() => { onToggleLike(articleId); setIsLiked(!isLiked); }}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
+                  isLiked ? 'bg-[#00A3FF]/20 text-[#00A3FF]' : 'bg-[#101114] text-[#E0E0E0] hover:bg-[#252830]'
+                }`}
+              >
+                <Heart className={`w-5 h-5 ${isLiked ? 'fill-current' : ''}`} />
+                <span>Like</span>
+              </button>
+              <button className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#101114] text-[#E0E0E0] hover:bg-[#252830] transition-colors">
+                <MessageCircle className="w-5 h-5" />
+                <span>{comments.length}</span>
+              </button>
+            </div>
+
+            <button
+              onClick={() => { onToggleBookmark(articleId); setIsBookmarked(!isBookmarked); }}
+              className={`p-2 rounded-lg transition-colors ${
+                isBookmarked ? 'bg-[#00A3FF]/20 text-[#00A3FF]' : 'bg-[#101114] text-[#E0E0E0] hover:bg-[#252830]'
+              }`}
+            >
+              <Bookmark className={`w-5 h-5 ${isBookmarked ? 'fill-current' : ''}`} />
+            </button>
+          </div>
+
+          {/* Comments Section */}
+          <div className="mt-8 pt-6 border-t border-[#2A2D35]">
+            <h3 className="text-lg font-semibold text-white mb-4">Comments ({comments.length})</h3>
+
+            {user && (
+              <div className="flex gap-3 mb-6">
+                <Avatar src={user.avatar_url} alt={user.display_name} size="sm" />
+                <div className="flex-1">
+                  <textarea
+                    value={commentText}
+                    onChange={e => setCommentText(e.target.value)}
+                    placeholder="Write a comment..."
+                    className="w-full bg-[#101114] border border-[#2A2D35] rounded-lg px-4 py-3 text-white text-sm focus:outline-none focus:border-[#00A3FF] transition-colors resize-none"
+                    rows={3}
+                  />
+                  <div className="flex justify-end mt-2">
+                    <Button size="sm" onClick={handleAddComment} disabled={!commentText.trim()}>
+                      <Send className="w-4 h-4" />
+                      Post
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {comments.length === 0 ? (
+              <p className="text-center text-[#E0E0E0] py-8">No comments yet. Be the first to comment!</p>
+            ) : (
+              <div className="space-y-4">
+                {comments.map(comment => (
+                  <div key={comment.id} className="bg-[#101114] rounded-lg p-4 border border-[#2A2D35]">
+                    <div className="flex items-center gap-3 mb-2">
+                      <button onClick={() => onNavigateToUser(comment.author_id)}>
+                        <Avatar
+                          src={comment.author?.avatar_url || null}
+                          alt={comment.author?.display_name || 'User'}
+                          size="sm"
+                        />
+                      </button>
+                      <div>
+                        <button
+                          onClick={() => onNavigateToUser(comment.author_id)}
+                          className="text-sm font-medium text-white hover:text-[#00A3FF] transition-colors"
+                        >
+                          {comment.author?.display_name}
+                        </button>
+                        <p className="text-xs text-[#E0E0E0]">{formatRelativeTime(comment.created_at)}</p>
+                      </div>
+                    </div>
+                    <p className="text-[#E0E0E0] text-sm ml-11">{comment.content}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </article>
+    </div>
+  );
+};
+
+// ============================================================================
+// USER PROFILE VIEW COMPONENT
+// ============================================================================
+
+interface UserProfileViewProps {
+  currentUser: Profile | null;
+  userId: string;
+  onGoBack: () => void;
+  onToggleFollow: (id: string) => void;
+  onNavigateToArticle: (id: string) => void;
+}
+
+const UserProfileView: React.FC<UserProfileViewProps> = ({
+  currentUser,
+  userId,
+  onGoBack,
+  onToggleFollow,
+  onNavigateToArticle
+}) => {
+  const [user, setUser] = useState<Profile | null>(null);
+  const [articles, setArticles] = useState<Article[]>([]);
+  const [stats, setStats] = useState({ followers: 0, following: 0, articles: 0 });
+  const [isFollowing, setIsFollowing] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    fetchUserData();
+  }, [userId, currentUser]);
+
+  const fetchUserData = async () => {
+    try {
+      const { data: userData, error } = await supabase
+        .from('users')
+        .select('*')
+        .eq('id', userId)
+        .single();
+
+      if (error) throw error;
+
+      if (userData) {
+        setUser(userData);
+
+        // Fetch articles
+        const { data: articlesData } = await supabase
+          .from('articles')
+          .select('*')
+          .eq('author_id', userId)
+          .eq('published', true)
+          .order('created_at', { ascending: false });
+
+        if (articlesData) {
+          setArticles(articlesData);
+        }
+
+        // Fetch follower/following counts
+        const [followersResult, followingResult] = await Promise.all([
+          supabase.from('follows').select('id', { count: 'exact' }).eq('following_id', userId),
+          supabase.from('follows').select('id', { count: 'exact' }).eq('follower_id', userId)
+        ]);
+
+        setStats({
+          followers: followersResult.count || 0,
+          following: followingResult.count || 0,
+          articles: articlesData?.length || 0
+        });
+
+        // Check if following
+        if (currentUser) {
+          const { data: followData } = await supabase
+            .from('follows')
+            .select('id')
+            .eq('follower_id', currentUser.id)
+            .eq('following_id', userId)
+            .single();
+
+          setIsFollowing(!!followData);
+        }
+      }
+    } catch (error) {
+      console.error('Failed to fetch user data:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleFollow = async () => {
+    await onToggleFollow(userId);
+    setIsFollowing(!isFollowing);
+    fetchUserData();
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#101114] flex items-center justify-center">
+        <RefreshCw className="w-8 h-8 text-[#00A3FF] animate-spin" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="max-w-4xl mx-auto px-4 py-6">
+        <button onClick={onGoBack} className="flex items-center gap-2 text-[#E0E0E0] hover:text-white mb-6">
+          <ArrowLeft className="w-4 h-4" />
+          Back
+        </button>
+        <div className="bg-[#1A1D23] rounded-2xl p-12 text-center">
+          <User className="w-12 h-12 text-[#E0E0E0] mx-auto mb-4" />
+          <p className="text-[#E0E0E0]">User not found</p>
+        </div>
+      </div>
+    );
+  }
+
+  const isOwnProfile = currentUser?.id === userId;
+
+  return (
+    <div className="max-w-4xl mx-auto px-4 py-6">
+      <button
+        onClick={onGoBack}
+        className="flex items-center gap-2 text-[#E0E0E0] hover:text-white mb-6 transition-colors"
+      >
+        <ArrowLeft className="w-4 h-4" />
+        Back
+      </button>
+
+      <div className="bg-[#1A1D23] rounded-2xl border border-[#2A2D35] overflow-hidden">
+        <div className="h-32 bg-gradient-to-r from-[#00A3FF]/20 to-[#00A3FF]/5" />
+
+        <div className="p-6 -mt-16">
+          <div className="flex flex-col md:flex-row items-start gap-6">
+            <Avatar
+              src={user.avatar_url}
+              alt={user.display_name}
+              size="xl"
+              className="border-4 border-[#1A1D23]"
+            />
+
+            <div className="flex-1">
+              <div className="flex items-start justify-between">
+                <div>
+                  <h1 className="text-2xl font-bold text-white">{user.display_name}</h1>
+                  <p className="text-[#E0E0E0]">@{user.username}</p>
+                </div>
+
+                {!isOwnProfile && currentUser && (
+                  <Button
+                    variant={isFollowing ? 'secondary' : 'primary'}
+                    onClick={handleFollow}
+                  >
+                    {isFollowing ? 'Following' : 'Follow'}
+                  </Button>
+                )}
+              </div>
+
+              <p className="text-[#E0E0E0] mt-4">{user.bio || 'No bio yet'}</p>
+
+              <div className="flex gap-6 mt-4">
+                <div>
+                  <span className="text-xl font-bold text-white">{stats.followers}</span>
+                  <span className="text-sm text-[#E0E0E0] ml-1">Followers</span>
+                </div>
+                <div>
+                  <span className="text-xl font-bold text-white">{stats.following}</span>
+                  <span className="text-sm text-[#E0E0E0] ml-1">Following</span>
+                </div>
+                <div>
+                  <span className="text-xl font-bold text-white">{stats.articles}</span>
+                  <span className="text-sm text-[#E0E0E0] ml-1">Articles</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="border-t border-[#2A2D35] p-6">
+          <h2 className="text-lg font-semibold text-white mb-4">Articles by {user.display_name}</h2>
+
+          {articles.length === 0 ? (
+            <p className="text-center text-[#E0E0E0] py-8">No articles published yet</p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {articles.map(a => (
+                <div
+                  key={a.id}
+                  onClick={() => onNavigateToArticle(a.id)}
+                  className="bg-[#101114] rounded-lg p-4 border border-[#2A2D35] hover:border-[#00A3FF]/50 cursor-pointer transition-colors"
+                >
+                  <h3 className="font-medium text-white mb-2 line-clamp-1">{a.title}</h3>
+                  <p className="text-sm text-[#E0E0E0]">{formatRelativeTime(a.created_at)}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default App;
